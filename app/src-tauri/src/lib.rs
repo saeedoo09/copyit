@@ -542,6 +542,20 @@ fn open_folder(path: String) {
     platform::open_folder(Path::new(&path));
 }
 
+/// Opens copyIT's own pages on GitHub in the browser; nothing else.
+#[tauri::command]
+fn open_url(url: String) {
+    if url.starts_with("https://github.com/saeedoo09/copyit") {
+        platform::open_folder(Path::new(&url));
+    }
+}
+
+/// Whether a copy is running: updates wait until none is.
+#[tauri::command]
+fn jobs_running(app: AppHandle) -> bool {
+    jobs::running_count(&app_state(&app).jobs) > 0
+}
+
 #[tauri::command]
 fn history_list(app: AppHandle) -> Vec<history::Entry> {
     app_state(&app).history.list()
@@ -665,6 +679,8 @@ pub fn run() {
             job_forget,
             shutdown_abort,
             open_folder,
+            open_url,
+            jobs_running,
             history_list,
             history_clear,
             history_repeat,

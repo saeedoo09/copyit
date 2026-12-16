@@ -1,1 +1,32 @@
-<!DOCTYPE html><html><body></body></html>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>copyIT</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="lgA" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#47a6ff"/><stop offset="1" stop-color="#0a4fd6"/></linearGradient>
+    <linearGradient id="lgB" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#b9dbff"/><stop offset="1" stop-color="#7fb3ff"/></linearGradient>
+  </defs>
+  <symbol id="logo" viewBox="0 0 32 32"><rect x="2.5" y="2.5" width="19" height="19" rx="5.5" fill="url(#lgB)"/><rect x="10.5" y="10.5" width="19" height="19" rx="5.5" fill="url(#lgA)"/><rect x="10.5" y="10.5" width="19" height="19" rx="5.5" fill="none" stroke="#fff" stroke-opacity=".35"/><path d="M15.5 20h8.5m-3.4-3.6L24.2 20l-3.6 3.6" stroke="#fff" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+</svg>
+<div class="win" id="win">
+  <header class="tbar" data-tauri-drag-region>
+    <svg width="16" height="16" aria-hidden="true"><use href="#logo"/></svg>
+    <span id="wtitle">copyIT</span>
+    <div class="cap">
+      <button id="bmin" data-act="minimize"><svg class="ic" aria-hidden="true"><use href="#minus"/></svg></button>
+      <button id="bclose" class="x" data-act="close"><svg class="ic" aria-hidden="true"><use href="#x"/></svg></button>
+    </div>
+  </header>
+  <main id="main" class="scroll"></main>
+  <footer id="foot" class="foot" hidden></footer>
+  <div id="veil" class="veil" hidden></div>
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

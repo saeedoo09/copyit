@@ -13,6 +13,7 @@
     "core:window:allow-set-size",
     "core:window:allow-set-title",
     "core:window:allow-set-focus",
+    "core:window:allow-set-progress-bar",
     "core:window:allow-show",
     "dialog:allow-open",
     "updater:default",
