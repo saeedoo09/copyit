@@ -1,0 +1,529 @@
+//! Runs a job from scan to summary, and takes pause/skip/cancel from the UI.
+
+use crate::copy::{self, Ctx, Done, Req, Stop};
+use crate::progress::{Phase, Progress, Snapshot, Stage};
+use crate::scan::{self, FilePlan, Plan};
+use crate::{
+    naming, platform, Conflict, ConflictAnswer, ConflictChoice, ConflictPolicy, Delegate,
+    ErrorAnswer, ErrorPolicy, Event, Failure, FileInfo, JobSpec, Mode, Outcome, SkipReason,
+    SpaceAnswer, StartError, Summary,
+};
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+pub struct Job {
+    spec: JobSpec,
+    progress: Progress,
+    paused: Mutex<bool>,
+    wake: Condvar,
+    cancelled: AtomicBool,
+    skips: Mutex<HashSet<usize>>,
+    verify: AtomicBool,
+    /// Held while a conflict question is open, so only one shows at a time;
+    /// holds the "do this for all" answer once given.
+    for_all: Mutex<Option<ConflictChoice>>,
+    asking_error: Mutex<()>,
+}
+
+struct Tally {
+    failed: Mutex<Vec<Failure>>,
+    verified: AtomicU64,
+    skipped: AtomicU64,
+}
+
+impl Job {
+    pub fn new(spec: JobSpec) -> Job {
+        let verify = spec.options.verify;
+        Job {
+            spec,
+            progress: Progress::new(),
+            paused: Mutex::new(false),
+            wake: Condvar::new(),
+            cancelled: AtomicBool::new(false),
+            skips: Mutex::new(HashSet::new()),
+            verify: AtomicBool::new(verify),
+            for_all: Mutex::new(None),
+            asking_error: Mutex::new(()),
+        }
+    }
+
+    pub fn spec(&self) -> &JobSpec {
+        &self.spec
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.progress.snapshot()
+    }
+
+    pub fn pause(&self) {
+        *self.paused.lock().unwrap() = true;
+        self.progress.paused.store(true, Relaxed);
+        self.progress.clock_stop();
+    }
+
+    pub fn resume(&self) {
+        *self.paused.lock().unwrap() = false;
+        self.progress.paused.store(false, Relaxed);
+        self.progress.clock_start();
+        self.wake.notify_all();
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Relaxed);
+        self.wake.notify_all();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+
+    /// Skips one file in flight (an `index` from the snapshot).
+    pub fn skip(&self, index: usize) {
+        self.skips.lock().unwrap().insert(index);
+        self.wake.notify_all();
+    }
+
+    /// Turns verification on or off for the files that start from now on.
+    /// A move always verifies.
+    pub fn set_verify(&self, on: bool) {
+        self.verify.store(on, Relaxed);
+    }
+
+    fn sleep(&self, d: Duration) {
+        let end = Instant::now() + d;
+        let mut g = self.paused.lock().unwrap();
+        while !self.is_cancelled() {
+            let now = Instant::now();
+            if now >= end {
+                break;
+            }
+            g = self.wake.wait_timeout(g, end - now).unwrap().0;
+        }
+    }
+
+    pub fn run(&self, d: &dyn Delegate) -> Result<Summary, StartError> {
+        let opts = &self.spec.options;
+        let moving = self.spec.mode == Mode::Move;
+        self.progress.set_phase(Phase::Scanning);
+        let plan = scan::scan(&self.spec, &|| self.is_cancelled(), &mut |files, bytes| {
+            self.progress.scanning(files, bytes);
+            d.event(Event::Scanning { files, bytes });
+        })?;
+        let tally = Tally {
+            failed: Mutex::new(vec![]),
+            verified: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+        };
+        if self.is_cancelled() {
+            return Ok(self.summary(&plan, &tally));
+        }
+
+        let planned_verify = self.verify.load(Relaxed) || moving;
+        self.progress
+            .planned(plan.files.len() as u64, plan.bytes, planned_verify);
+        d.event(Event::Planned {
+            files: plan.files.len() as u64,
+            bytes: plan.bytes,
+            conflicts: plan.conflicts,
+        });
+
+        let same_volume: Vec<bool> = plan
+            .items
+            .iter()
+            .map(|it| {
+                let parent = it.dst.parent().unwrap_or(&it.dst);
+                platform::volume_key(&it.src).is_some()
+                    && platform::volume_key(&it.src) == platform::volume_key(parent)
+            })
+            .collect();
+
+        if opts.check_space && !self.space_ok(&plan, &same_volume, moving, d) {
+            self.cancel();
+            return Ok(self.summary(&plan, &tally));
+        }
+
+        self.progress.set_phase(Phase::Copying);
+        self.progress.clock_start();
+
+        // A move on one drive: rename whole items when nothing is in the way.
+        let mut whole = vec![false; plan.items.len()];
+        if moving {
+            for (i, it) in plan.items.iter().enumerate() {
+                if same_volume[i]
+                    && fs::symlink_metadata(&it.dst).is_err()
+                    && fs::rename(&it.src, &it.dst).is_ok()
+                {
+                    whole[i] = true;
+                }
+            }
+        }
+
+        for dir in &plan.dirs {
+            if !whole[dir.item] {
+                let _ = fs::create_dir_all(&dir.dst);
+            }
+        }
+        for (src, dst, reason) in &plan.skipped {
+            tally.failed.lock().unwrap().push(Failure {
+                src: src.clone(),
+                dst: dst.clone(),
+                reason: *reason,
+            });
+            d.event(Event::FileDone {
+                src: src.clone(),
+                dst: dst.clone(),
+                size: 0,
+                outcome: Outcome::Failed { reason: *reason },
+            });
+        }
+
+        let workers = opts
+            .parallel
+            .unwrap_or_else(|| self.auto_parallel(&plan))
+            .max(1);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, Relaxed);
+                    if i >= plan.files.len() || self.is_cancelled() {
+                        break;
+                    }
+                    self.file(i, &plan, &whole, &same_volume, planned_verify, &tally, d);
+                });
+            }
+        });
+
+        self.progress.set_phase(Phase::Finishing);
+        // Children before parents: writing into a folder changes its dates.
+        for dir in plan.dirs.iter().rev() {
+            if whole[dir.item] {
+                continue;
+            }
+            if opts.keep_meta && !self.is_cancelled() {
+                let _ = platform::set_dir_times(&dir.dst, &dir.meta);
+                let _ = platform::copy_attributes(&dir.meta, &dir.dst);
+            }
+            if moving {
+                let _ = fs::remove_dir(&dir.src); // only if now empty
+            }
+        }
+        self.progress.clock_stop();
+        self.progress.set_phase(Phase::Done);
+        Ok(self.summary(&plan, &tally))
+    }
+
+    fn auto_parallel(&self, plan: &Plan) -> usize {
+        let (Some(first), true) = (plan.items.first(), plan.files.len() > 1) else {
+            return 1;
+        };
+        let dst = first.dst.parent().unwrap_or(&first.dst);
+        match (platform::is_ssd(&first.src), platform::is_ssd(dst)) {
+            (Some(true), Some(true)) => 4,
+            _ => 1,
+        }
+    }
+
+    fn space_ok(&self, plan: &Plan, same_volume: &[bool], moving: bool, d: &dyn Delegate) -> bool {
+        let need: u64 = plan
+            .files
+            .iter()
+            .filter(|f| !f.done && !(moving && same_volume[f.item]))
+            .map(|f| f.size)
+            .sum();
+        let Some(first) = plan.items.first() else {
+            return true;
+        };
+        let dst = first.dst.parent().unwrap_or(&first.dst);
+        loop {
+            let Some(free) = platform::available_space(dst) else {
+                return true;
+            };
+            if need <= free {
+                return true;
+            }
+            match d.space(need, free) {
+                SpaceAnswer::Retry => continue,
+                SpaceAnswer::StartAnyway => return true,
+                SpaceAnswer::Cancel => return false,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn file(
+        &self,
+        i: usize,
+        plan: &Plan,
+        whole: &[bool],
+        same_volume: &[bool],
+        planned_verify: bool,
+        tally: &Tally,
+        d: &dyn Delegate,
+    ) {
+        let f = &plan.files[i];
+        let opts = &self.spec.options;
+        let moving = self.spec.mode == Mode::Move;
+        let done = |outcome: Outcome, dst: &Path| {
+            d.event(Event::FileDone {
+                src: f.src.clone(),
+                dst: dst.to_path_buf(),
+                size: f.size,
+                outcome,
+            });
+        };
+
+        if whole[f.item] || f.done {
+            self.progress
+                .file_end(i, f.size, planned_verify, true, false);
+            let outcome = if f.done {
+                Outcome::Skipped {
+                    reason: SkipReason::AlreadyDone,
+                }
+            } else {
+                Outcome::Renamed
+            };
+            return done(outcome, &f.dst);
+        }
+
+        let mut dst = f.dst.clone();
+        if let Ok(existing) = fs::symlink_metadata(&dst) {
+            let Some(choice) = self.choose(f, &existing, plan.conflicts, d) else {
+                return; // cancelled
+            };
+            let keep = match choice {
+                ConflictChoice::Replace => true,
+                ConflictChoice::KeepBoth => {
+                    dst = naming::keep_both(&dst, false, |p| fs::symlink_metadata(p).is_ok());
+                    true
+                }
+                ConflictChoice::Skip => false,
+                ConflictChoice::ReplaceIfNewer => newer(f, &existing),
+            };
+            if !keep {
+                self.progress
+                    .file_end(i, f.size, planned_verify, false, false);
+                tally.skipped.fetch_add(1, Relaxed);
+                return done(
+                    Outcome::Skipped {
+                        reason: SkipReason::Exists,
+                    },
+                    &dst,
+                );
+            }
+        }
+
+        let mut attempts = 0;
+        loop {
+            let verify = self.verify.load(Relaxed) || moving;
+            self.progress
+                .file_start(i, f.src.clone(), f.size, planned_verify, verify);
+            let req = Req {
+                index: i,
+                src: &f.src,
+                dst: &dst,
+                verify,
+                keep_meta: opts.keep_meta,
+                moving,
+                same_volume: same_volume[f.item],
+            };
+            let reason = match copy::copy_file(self, &req) {
+                Ok(Done::Copied { verified }) => {
+                    self.progress
+                        .file_end(i, f.size, planned_verify, true, false);
+                    if verified {
+                        tally.verified.fetch_add(1, Relaxed);
+                    }
+                    return done(Outcome::Copied { verified }, &dst);
+                }
+                Ok(Done::Renamed) => {
+                    self.progress
+                        .file_end(i, f.size, planned_verify, true, false);
+                    return done(Outcome::Renamed, &dst);
+                }
+                Err(Stop::Cancel) => {
+                    self.progress.undo(i);
+                    return;
+                }
+                Err(Stop::Skip) => {
+                    self.progress.undo(i);
+                    self.progress
+                        .file_end(i, f.size, planned_verify, false, false);
+                    tally.skipped.fetch_add(1, Relaxed);
+                    return done(
+                        Outcome::Skipped {
+                            reason: SkipReason::User,
+                        },
+                        &dst,
+                    );
+                }
+                Err(Stop::FailFinal(reason)) => reason,
+                Err(Stop::Fail(reason)) => {
+                    self.progress.undo(i);
+                    attempts += 1;
+                    let again = match opts.on_error {
+                        ErrorPolicy::RetryThenSkip => {
+                            let again = reason.worth_retrying() && attempts <= opts.retries;
+                            if again {
+                                self.sleep(opts.retry_delay);
+                            }
+                            again && !self.is_cancelled()
+                        }
+                        ErrorPolicy::SkipNow => false,
+                        ErrorPolicy::Ask => {
+                            let _one = self.asking_error.lock().unwrap();
+                            let failure = Failure {
+                                src: f.src.clone(),
+                                dst: dst.clone(),
+                                reason,
+                            };
+                            match d.error(&failure) {
+                                ErrorAnswer::Retry => true,
+                                ErrorAnswer::Skip => false,
+                                ErrorAnswer::Cancel => {
+                                    self.cancel();
+                                    return;
+                                }
+                            }
+                        }
+                    };
+                    if again {
+                        continue;
+                    }
+                    if self.is_cancelled() {
+                        return;
+                    }
+                    reason
+                }
+            };
+            self.progress.undo(i);
+            self.progress
+                .file_end(i, f.size, planned_verify, false, true);
+            tally.failed.lock().unwrap().push(Failure {
+                src: f.src.clone(),
+                dst: dst.clone(),
+                reason,
+            });
+            return done(Outcome::Failed { reason }, &dst);
+        }
+    }
+
+    /// The choice for one existing file: the setting, a "do this for all"
+    /// answer, or the user's. `None` means the user cancelled the job.
+    fn choose(
+        &self,
+        f: &FilePlan,
+        existing: &fs::Metadata,
+        total: usize,
+        d: &dyn Delegate,
+    ) -> Option<ConflictChoice> {
+        if let ConflictPolicy::Always(c) = self.spec.options.on_conflict {
+            return Some(c);
+        }
+        let mut for_all = self.for_all.lock().unwrap();
+        if let Some(c) = *for_all {
+            return Some(c);
+        }
+        if self.is_cancelled() {
+            return None;
+        }
+        let src_meta = fs::metadata(&f.src).ok();
+        let conflict = Conflict {
+            src: FileInfo {
+                path: f.src.clone(),
+                size: src_meta.as_ref().map(|m| m.len()).unwrap_or(f.size),
+                modified: src_meta.and_then(|m| m.modified().ok()),
+            },
+            dst: FileInfo {
+                path: f.dst.clone(),
+                size: existing.len(),
+                modified: existing.modified().ok(),
+            },
+            total: total.max(1),
+        };
+        self.progress.clock_stop();
+        let answer = d.conflict(&conflict);
+        if !*self.paused.lock().unwrap() {
+            self.progress.clock_start();
+        }
+        match answer {
+            ConflictAnswer::Choose { choice, apply_all } => {
+                if apply_all {
+                    *for_all = Some(choice);
+                }
+                Some(choice)
+            }
+            ConflictAnswer::Cancel => {
+                self.cancel();
+                None
+            }
+        }
+    }
+
+    fn summary(&self, plan: &Plan, tally: &Tally) -> Summary {
+        let snap = self.progress.snapshot();
+        let active = self.progress.active();
+        let bytes_done = self.progress.bytes_copied();
+        let secs = active.as_secs_f64();
+        Summary {
+            mode: self.spec.mode,
+            files_total: (plan.files.len() + plan.skipped.len()) as u64,
+            bytes_total: plan.bytes,
+            files_done: snap.files_done,
+            bytes_done,
+            skipped: tally.skipped.load(Relaxed),
+            verified: tally.verified.load(Relaxed),
+            failed: std::mem::take(&mut *tally.failed.lock().unwrap()),
+            cancelled: self.is_cancelled(),
+            active,
+            avg_speed: if secs > 0.0 {
+                (bytes_done as f64 / secs) as u64
+            } else {
+                0
+            },
+        }
+    }
+}
+
+fn newer(f: &FilePlan, existing: &fs::Metadata) -> bool {
+    let src = fs::metadata(&f.src).and_then(|m| m.modified()).ok();
+    let dst = existing.modified().ok();
+    match (src, dst) {
+        (Some(s), Some(d)) => s > d,
+        _ => false,
+    }
+}
+
+impl Ctx for Job {
+    fn checkpoint(&self, index: usize) -> Result<(), Stop> {
+        if self.is_cancelled() {
+            return Err(Stop::Cancel);
+        }
+        if self.skips.lock().unwrap().remove(&index) {
+            return Err(Stop::Skip);
+        }
+        let mut p = self.paused.lock().unwrap();
+        while *p && !self.is_cancelled() {
+            p = self.wake.wait(p).unwrap();
+            if self.skips.lock().unwrap().remove(&index) {
+                return Err(Stop::Skip);
+            }
+        }
+        if self.is_cancelled() {
+            return Err(Stop::Cancel);
+        }
+        Ok(())
+    }
+
+    fn add(&self, index: usize, n: u64) {
+        self.progress.add(index, n);
+    }
+
+    fn stage(&self, index: usize, stage: Stage) {
+        self.progress.stage(index, stage);
+    }
+}
