@@ -250,9 +250,20 @@ pub use imp::*;
 /// Sets a folder's dates after its contents are written (writing files
 /// changes the folder's modified date).
 pub fn set_dir_times(path: &Path, src: &Metadata) -> io::Result<()> {
-    let m = filetime::FileTime::from_last_modification_time(src);
-    let a = filetime::FileTime::from_last_access_time(src);
-    filetime::set_file_times(path, a, m)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Needed to open a folder as a handle.
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    #[cfg(unix)]
+    {
+        opts.write(false).read(true);
+    }
+    let dir = opts.open(path)?;
+    set_times(&dir, src)
 }
 
 /// A buffer whose start is aligned for uncached reads.

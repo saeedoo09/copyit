@@ -70,6 +70,15 @@ fn write(p: &Path, data: &[u8]) {
     fs::write(p, data).unwrap();
 }
 
+fn set_mtime(p: &Path, t: SystemTime) {
+    fs::File::options()
+        .write(true)
+        .open(p)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+}
+
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
@@ -113,7 +122,7 @@ fn copies_a_tree_with_verification_and_dates() {
     write(&src.join("data/deep/x.jpg"), &pattern(5000, 2));
     fs::create_dir_all(src.join("nothing-inside")).unwrap();
     let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
-    filetime::set_file_mtime(src.join("a.txt"), filetime::FileTime::from_system_time(old)).unwrap();
+    set_mtime(&src.join("a.txt"), old);
 
     let dest = t.path().join("Backup");
     fs::create_dir_all(&dest).unwrap();
@@ -242,11 +251,11 @@ fn conflict_policies() {
 #[test]
 fn replace_if_newer_compares_dates() {
     let (_t, src, dest) = conflict_setup();
-    let ft = |secs| filetime::FileTime::from_unix_time(secs, 0);
-    filetime::set_file_mtime(src.join("a.txt"), ft(2_000_000_000)).unwrap(); // newer
-    filetime::set_file_mtime(dest.join("a.txt"), ft(1_000_000_000)).unwrap();
-    filetime::set_file_mtime(src.join("b.txt"), ft(1_000_000_000)).unwrap(); // older
-    filetime::set_file_mtime(dest.join("b.txt"), ft(2_000_000_000)).unwrap();
+    let ft = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+    set_mtime(&src.join("a.txt"), ft(2_000_000_000)); // newer
+    set_mtime(&dest.join("a.txt"), ft(1_000_000_000));
+    set_mtime(&src.join("b.txt"), ft(1_000_000_000)); // older
+    set_mtime(&dest.join("b.txt"), ft(2_000_000_000));
     let d = Answers::new(ConflictAnswer::Choose {
         choice: ConflictChoice::ReplaceIfNewer,
         apply_all: true,

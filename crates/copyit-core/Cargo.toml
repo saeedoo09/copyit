@@ -4,10 +4,10 @@ description = "The copy engine behind copyIT: copy, move, BLAKE3 verification, c
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 blake3 = "1"
-filetime = "0.2"
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
