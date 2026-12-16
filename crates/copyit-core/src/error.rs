@@ -1,11 +1,11 @@
 //! Why a file could not be copied, in a form the UI can translate.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io;
 
 /// The reason a file failed. The UI turns each kind into a sentence in the
 /// user's language; `Other` carries the OS error code for the report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "code", rename_all = "snake_case")]
 pub enum FailKind {
     /// The file is open in another program (sharing or lock violation).
