@@ -6,7 +6,7 @@ members = ["crates/copyit-core"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/OWNER/copyit"
+repository = "https://github.com/saeedoo09/copyit"
 
 [profile.release]
 lto = true
