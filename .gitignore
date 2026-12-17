@@ -5,3 +5,4 @@ node_modules/
 /app/src-tauri/gen/
 /.screens/
 /app/release.conf.json
+/app/shell.conf.json

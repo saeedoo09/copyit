@@ -53,9 +53,11 @@ open-source projects for free: apply at https://signpath.org/apply.
 Once accepted, in SignPath / بعد القبول، في SignPath:
 
 1. A project with the slug `copyit`, linked to this GitHub repository.
-2. Two artifact configurations / إعدادان للملفات:
-   - `exe`: a zip that contains `copyit.exe` (Authenticode).
+2. Three artifact configurations / ثلاثة إعدادات للملفات:
+   - `exe`: a zip that contains `copyit.exe` and, when present,
+     `copyit_shell.dll` (Authenticode).
    - `installer`: a zip that contains `copyIT_*_x64-setup.exe` (Authenticode).
+   - `msix`: a zip that contains `copyit-shell.msix` (MSIX / AppX).
 3. A signing policy, by default `release-signing` (another name: set the
    variable `SIGNPATH_POLICY`).
 
@@ -65,6 +67,16 @@ On GitHub / في GitHub:
 |---|---|
 | Variables | `SIGNPATH_ORGANIZATION_ID` |
 | Secrets | `SIGNPATH_API_TOKEN` |
+| Variables | `MSIX_PUBLISHER`: the signing certificate's subject exactly, e.g. `CN=…, O=…, C=…` / اسم صاحب الشهادة كما هو |
+
+`MSIX_PUBLISHER` turns on copyIT's entries in the new Windows 11 menu: they
+come in a small package that Windows installs only when it is signed and its
+publisher matches the certificate. Without it, the entries are in
+"Show more options".
+
+يفعّل `MSIX_PUBLISHER` إدخالات copyIT في قائمة Windows 11 الجديدة: فهي تأتي في
+حزمة صغيرة لا يثبّتها Windows إلا إذا كانت موقّعة ويطابق ناشرها الشهادة. وبدونه
+تظهر الإدخالات تحت «عرض المزيد من الخيارات».
 
 The release workflow signs as soon as these exist; until then it builds
 unsigned files.

@@ -33,6 +33,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy -p copyit --all-targets -- -D warnings
+      - run: cargo clippy -p copyit-shell -- -D warnings
       - run: cargo test -p copyit
       - uses: actions/setup-node@v4
         with:

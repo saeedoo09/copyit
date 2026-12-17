@@ -10,6 +10,8 @@ name: Release
 #   secret   TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 #   variable SIGNPATH_ORGANIZATION_ID     code signing (see packaging/SIGNING.md)
 #   secret   SIGNPATH_API_TOKEN
+#   variable MSIX_PUBLISHER               the signing certificate's subject, for
+#                                         the Windows 11 menu (needs SignPath)
 # Without them the build still works: unsigned, and without update files.
 
 on:
@@ -30,6 +32,8 @@ jobs:
       SIGNPATH: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
       UPDATER: ${{ vars.UPDATER_PUBKEY != '' }}
       HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+      # The Windows 11 menu works only when its package is signed.
+      SHELL_MENU: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && vars.MSIX_PUBLISHER != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -64,6 +68,9 @@ jobs:
         run: |
           npm ci
           npx tauri build --no-bundle --config release.conf.json
+      - name: Build the Windows 11 menu
+        if: env.SHELL_MENU == 'true'
+        run: cargo build --release -p copyit-shell
 
       # ---- code signing of copyit.exe (only when SignPath is set up)
       - name: Upload copyit.exe for signing
@@ -72,7 +79,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: unsigned-exe
-          path: target/release/copyit.exe
+          path: |
+            target/release/copyit.exe
+            target/release/copyit_shell.dll
       - name: Sign copyit.exe
         if: env.SIGNPATH == 'true'
         uses: signpath/github-action-submit-signing-request@v1
@@ -87,11 +96,62 @@ jobs:
           output-artifact-directory: signed-exe
       - name: Use the signed copyit.exe
         if: env.SIGNPATH == 'true'
-        run: cp signed-exe/copyit.exe target/release/copyit.exe
+        run: |
+          cp signed-exe/copyit.exe target/release/copyit.exe
+          if [[ -f signed-exe/copyit_shell.dll ]]; then cp signed-exe/copyit_shell.dll target/release/; fi
+
+      # ---- the sparse package that adds the Windows 11 menu
+      - name: Make the menu package
+        if: env.SHELL_MENU == 'true'
+        shell: pwsh
+        env:
+          PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+        run: |
+          $dir = "target/shell/pkg"
+          New-Item -ItemType Directory -Force "$dir/Assets" | Out-Null
+          (Get-Content packaging/shell/AppxManifest.xml -Raw).
+            Replace("@PUBLISHER@", [Security.SecurityElement]::Escape($env:PUBLISHER)).
+            Replace("@VERSION@", $env:VERSION) | Set-Content "$dir/AppxManifest.xml" -Encoding utf8
+          foreach ($f in "Square150x150Logo.png", "Square44x44Logo.png", "StoreLogo.png") {
+            Copy-Item "app/src-tauri/icons/$f" "$dir/Assets/$f"
+          }
+          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/makeappx.exe" |
+            Sort-Object FullName | Select-Object -Last 1
+          & $makeappx.FullName pack /d $dir /p target/shell/copyit-shell.msix /nv /o
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Upload the menu package for signing
+        if: env.SHELL_MENU == 'true'
+        id: msix
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-msix
+          path: target/shell/copyit-shell.msix
+      - name: Sign the menu package
+        if: env.SHELL_MENU == 'true'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: copyit
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY || 'release-signing' }}
+          artifact-configuration-slug: msix
+          github-artifact-id: ${{ steps.msix.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-msix
+      - name: Put the menu into the installer
+        if: env.SHELL_MENU == 'true'
+        run: |
+          cp signed-msix/copyit-shell.msix target/shell/copyit-shell.msix
+          node -e 'require("fs").writeFileSync("app/shell.conf.json", JSON.stringify({bundle:{resources:{
+            "../../target/release/copyit_shell.dll": "copyit_shell.dll",
+            "../../target/shell/copyit-shell.msix": "copyit-shell.msix"}}}))'
 
       - name: Build the installer
         working-directory: app
-        run: npx tauri bundle --bundles nsis --config release.conf.json
+        run: |
+          configs=(--config release.conf.json)
+          if [[ "$SHELL_MENU" == true ]]; then configs+=(--config shell.conf.json); fi
+          npx tauri bundle --bundles nsis "${configs[@]}"
 
       # ---- code signing of the installer
       - name: Upload the installer for signing

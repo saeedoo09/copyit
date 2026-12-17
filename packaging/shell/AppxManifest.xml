@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- copyIT's sparse package: it gives Explorer the Windows 11 menu entries
+     in copyit_shell.dll, which stays in copyIT's own folder. The release
+     workflow fills in @PUBLISHER@ (it must match the signing certificate)
+     and @VERSION@. The class ids are the ones in crates/copyit-shell. -->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap10 desktop4 desktop5 com rescap">
+  <Identity Name="copyIT.ShellMenu" Publisher="@PUBLISHER@" Version="@VERSION@.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>copyIT</DisplayName>
+    <PublisherDisplayName>copyIT</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+  <Resources>
+    <Resource Language="en-us" />
+    <Resource Language="ar" />
+  </Resources>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="unvirtualizedResources" />
+  </Capabilities>
+  <Applications>
+    <Application Id="copyIT" Executable="copyit.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements AppListEntry="none" DisplayName="copyIT" Description="copyIT"
+        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" />
+      <Extensions>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="Directory\Background">
+              <desktop5:Verb Id="copyITPaste" Clsid="B994ADEF-0219-4131-B497-46A5E245F3AE" />
+              <desktop5:Verb Id="copyITMoveHere" Clsid="B13DCB69-4C1C-406B-8F0E-88207147B4CA" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb Id="copyITPaste" Clsid="B994ADEF-0219-4131-B497-46A5E245F3AE" />
+              <desktop5:Verb Id="copyITMoveHere" Clsid="B13DCB69-4C1C-406B-8F0E-88207147B4CA" />
+              <desktop5:Verb Id="copyITCopyTo" Clsid="7CE8B22A-302D-4201-9AAD-8F8686F6156F" />
+              <desktop5:Verb Id="copyITMoveTo" Clsid="F43EA6FB-5808-4B7B-AD93-832DC528BF61" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="*">
+              <desktop5:Verb Id="copyITCopyTo" Clsid="7CE8B22A-302D-4201-9AAD-8F8686F6156F" />
+              <desktop5:Verb Id="copyITMoveTo" Clsid="F43EA6FB-5808-4B7B-AD93-832DC528BF61" />
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="copyIT menu">
+              <com:Class Id="B994ADEF-0219-4131-B497-46A5E245F3AE" Path="copyit_shell.dll" ThreadingModel="STA" />
+              <com:Class Id="B13DCB69-4C1C-406B-8F0E-88207147B4CA" Path="copyit_shell.dll" ThreadingModel="STA" />
+              <com:Class Id="7CE8B22A-302D-4201-9AAD-8F8686F6156F" Path="copyit_shell.dll" ThreadingModel="STA" />
+              <com:Class Id="F43EA6FB-5808-4B7B-AD93-832DC528BF61" Path="copyit_shell.dll" ThreadingModel="STA" />
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+</Package>
