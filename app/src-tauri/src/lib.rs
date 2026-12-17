@@ -618,7 +618,35 @@ fn resume_discard(app: AppHandle, id: u64) {
 
 // --------------------------------------------------------------------- run
 
+/// The installer's calls: `--register` adds the right-click menu after
+/// setup, `--unregister` takes everything out of the registry before
+/// uninstalling. Neither opens a window.
+fn installer_call(arg: Option<&str>) -> bool {
+    let on = match arg {
+        Some("--register") => true,
+        Some("--unregister") => false,
+        _ => return false,
+    };
+    if platform::portable_data_dir().is_some() {
+        return true;
+    }
+    // The same folder Tauri's app_data_dir() gives, without starting Tauri.
+    let settings = std::env::var_os("APPDATA")
+        .map(|d| Settings::load(&PathBuf::from(d).join(IDENTIFIER)))
+        .unwrap_or_default();
+    let _ = platform::set_context_menu(on && settings.context_menu, Lang::resolve(&settings.lang));
+    if !on {
+        platform::set_run_once(false);
+    }
+    true
+}
+
+const IDENTIFIER: &str = "io.github.saeedoo09.copyit";
+
 pub fn run() {
+    if installer_call(std::env::args().nth(1).as_deref()) {
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             handle(app, args, PathBuf::from(cwd));

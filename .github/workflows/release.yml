@@ -1,0 +1,157 @@
+name: Release
+
+# A tag like v0.1.0 builds everything and creates a draft release to check
+# and publish by hand. "Run workflow" builds the same files without a
+# release, to try them out (they are in the run's artifacts).
+#
+# Optional settings (Settings → Secrets and variables → Actions):
+#   variable UPDATER_PUBKEY               public key from `tauri signer generate`
+#   secret   TAURI_SIGNING_PRIVATE_KEY    its private key
+#   secret   TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+#   variable SIGNPATH_ORGANIZATION_ID     code signing (see packaging/SIGNING.md)
+#   secret   SIGNPATH_API_TOKEN
+# Without them the build still works: unsigned, and without update files.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      SIGNPATH: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+      UPDATER: ${{ vars.UPDATER_PUBKEY != '' }}
+      HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Version
+        run: |
+          VERSION=$(node -p "require('./app/src-tauri/tauri.conf.json').version")
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not match the version $VERSION in tauri.conf.json"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "SETUP=copyIT_${VERSION}_x64-setup.exe" >> "$GITHUB_ENV"
+
+      - name: Updater public key
+        env:
+          PUBKEY: ${{ vars.UPDATER_PUBKEY }}
+        run: |
+          if [[ "$UPDATER" != true ]]; then
+            echo "::warning::UPDATER_PUBKEY is not set: this build cannot update itself."
+          fi
+          node -e 'require("fs").writeFileSync("app/release.conf.json", JSON.stringify({plugins:{updater:{pubkey:process.env.PUBKEY||""}}}))'
+
+      - name: Build the program
+        working-directory: app
+        run: |
+          npm ci
+          npx tauri build --no-bundle --config release.conf.json
+
+      # ---- code signing of copyit.exe (only when SignPath is set up)
+      - name: Upload copyit.exe for signing
+        if: env.SIGNPATH == 'true'
+        id: exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-exe
+          path: target/release/copyit.exe
+      - name: Sign copyit.exe
+        if: env.SIGNPATH == 'true'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: copyit
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY || 'release-signing' }}
+          artifact-configuration-slug: exe
+          github-artifact-id: ${{ steps.exe.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-exe
+      - name: Use the signed copyit.exe
+        if: env.SIGNPATH == 'true'
+        run: cp signed-exe/copyit.exe target/release/copyit.exe
+
+      - name: Build the installer
+        working-directory: app
+        run: npx tauri bundle --bundles nsis --config release.conf.json
+
+      # ---- code signing of the installer
+      - name: Upload the installer for signing
+        if: env.SIGNPATH == 'true'
+        id: setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-setup
+          path: target/release/bundle/nsis/${{ env.SETUP }}
+      - name: Sign the installer
+        if: env.SIGNPATH == 'true'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: copyit
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY || 'release-signing' }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.setup.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-setup
+      - name: Use the signed installer
+        if: env.SIGNPATH == 'true'
+        run: cp "signed-setup/$SETUP" "target/release/bundle/nsis/$SETUP"
+
+      - name: Collect the files
+        run: |
+          mkdir -p dist portable/copyIT
+          cp "target/release/bundle/nsis/$SETUP" dist/
+          cp target/release/copyit.exe LICENSE portable/copyIT/
+          cp packaging/portable/README.txt portable/copyIT/
+          : > portable/copyIT/portable
+          (cd portable && 7z a -tzip "../dist/copyIT_${VERSION}_x64-portable.zip" copyIT >/dev/null)
+
+      - name: Update files (latest.json)
+        if: env.HAS_UPDATER_KEY == 'true' && env.UPDATER == 'true'
+        working-directory: app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          npx tauri signer sign "../dist/$SETUP"
+          node ../packaging/latest-json.mjs "$VERSION" "../dist/$SETUP" > ../dist/latest.json
+
+      - name: winget manifests
+        run: node packaging/winget/make.mjs "$VERSION" "dist/$SETUP" winget
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: copyIT-${{ env.VERSION }}
+          path: dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winget-${{ env.VERSION }}
+          path: winget/
+
+      - name: Draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --title "copyIT $VERSION" \
+            --notes-file packaging/release-notes.md dist/*
