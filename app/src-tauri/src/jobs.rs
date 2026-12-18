@@ -15,7 +15,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, UserAttentionType};
@@ -183,15 +183,67 @@ impl Drives {
     }
 }
 
+const UPDATE_BUSY: &str = "an update is being installed; try again after copyIT restarts";
+
 #[derive(Default)]
 pub struct Jobs {
     next: AtomicU64,
     map: Mutex<Vec<Arc<Entry>>>,
     drives: Drives,
     running: AtomicUsize,
+    update_pending: AtomicBool,
+    gate: Mutex<()>,
 }
 
 impl Jobs {
+    /// Refuses launches while the updater owns the app.
+    pub fn ensure_launchable(&self) -> Result<(), String> {
+        if self.update_pending() {
+            return Err(UPDATE_BUSY.into());
+        }
+        Ok(())
+    }
+
+    pub fn update_pending(&self) -> bool {
+        self.update_pending.load(SeqCst)
+    }
+
+    fn begin_launch(&self, entry: &Entry, from: LaunchFrom) -> Result<(), String> {
+        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_launchable()?;
+        entry
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin(from)
+    }
+
+    /// Atomically claims the updater gate if every job entry is terminal.
+    pub fn begin_update(&self) -> bool {
+        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if self.update_pending.load(SeqCst) {
+            return false;
+        }
+        let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = map.iter().any(|e| {
+            let st = e.state.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(
+                st.stage,
+                Stage::Confirm | Stage::Cut | Stage::Waiting | Stage::Running
+            )
+        });
+        if busy {
+            return false;
+        }
+        self.update_pending.store(true, SeqCst);
+        true
+    }
+
+    /// Releases the updater gate if the update failed or was cancelled.
+    pub fn release_update(&self) {
+        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.update_pending.store(false, SeqCst);
+    }
     pub fn get(&self, id: u64) -> Option<Arc<Entry>> {
         self.map
             .lock()
@@ -623,8 +675,8 @@ pub fn launch(
 ) -> Result<(), String> {
     let app = app.clone();
     {
+        app.state::<App>().jobs.begin_launch(&entry, from)?;
         let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.begin(from)?;
         spec.options.verify = st.verify;
         st.mode = spec.mode;
         st.summary = None;
@@ -1068,6 +1120,58 @@ mod tests {
             st.begin(LaunchFrom::Retry).unwrap();
             assert_eq!(st.stage, Stage::Waiting);
             assert!(st.begin(LaunchFrom::Retry).is_err());
+        }
+    }
+
+    #[test]
+    fn update_gate_refuses_non_terminal_jobs() {
+        let jobs = Jobs::default();
+        let waiting = new_entry(&jobs, Stage::Waiting);
+        assert!(!jobs.begin_update());
+        assert!(!jobs.update_pending());
+        waiting.state.lock().unwrap().stage = Stage::Done;
+        assert!(jobs.begin_update());
+        assert!(jobs.update_pending());
+        jobs.release_update();
+        assert!(!jobs.update_pending());
+
+        let running = new_entry(&jobs, Stage::Running);
+        assert!(!jobs.begin_update());
+        running.state.lock().unwrap().stage = Stage::Done;
+
+        let confirm = new_entry(&jobs, Stage::Confirm);
+        assert!(!jobs.begin_update());
+        confirm.state.lock().unwrap().stage = Stage::Error;
+
+        let cut = new_entry(&jobs, Stage::Cut);
+        assert!(!jobs.begin_update());
+        cut.state.lock().unwrap().stage = Stage::Done;
+
+        assert!(jobs.begin_update());
+        jobs.release_update();
+    }
+
+    #[test]
+    fn update_gate_blocks_launches_until_released() {
+        let jobs = Jobs::default();
+        assert!(jobs.begin_update());
+        let entry = new_entry(&jobs, Stage::Confirm);
+        let err = jobs
+            .begin_launch(&entry, LaunchFrom::Start)
+            .expect_err("launch must be refused while an update is pending");
+        assert!(err.contains("update"));
+        {
+            let st = entry.state.lock().unwrap();
+            assert_eq!(st.stage, Stage::Confirm);
+            assert!(!st.active);
+        }
+
+        jobs.release_update();
+        jobs.begin_launch(&entry, LaunchFrom::Start).unwrap();
+        {
+            let st = entry.state.lock().unwrap();
+            assert_eq!(st.stage, Stage::Waiting);
+            assert!(st.active);
         }
     }
 

@@ -21,6 +21,11 @@ on:
     tags: ["v*"]
     branches: [release]
   workflow_dispatch:
+    inputs:
+      allow_no_updater_key:
+        description: Build without updater keys (unsigned update files are skipped)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -60,16 +65,18 @@ jobs:
       - name: Updater public key
         env:
           PUBKEY: ${{ vars.UPDATER_PUBKEY || secrets.UPDATER_PUBKEY }}
+          ALLOW_NO_UPDATER_KEY: ${{ inputs.allow_no_updater_key }}
         run: |
           echo "UPDATER_PUBKEY found: $UPDATER"
           echo "TAURI_SIGNING_PRIVATE_KEY found: $HAS_UPDATER_KEY"
           if [[ "$UPDATER" != true || "$HAS_UPDATER_KEY" != true ]]; then
-            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$ALLOW_NO_UPDATER_KEY" == true ]]; then
+              echo "::warning::The updater keys are not set: this build cannot update itself."
+            else
               # A release without them could never update itself: stop here.
               echo "::error::The updater keys are missing (UPDATER_PUBKEY: $UPDATER, TAURI_SIGNING_PRIVATE_KEY: $HAS_UPDATER_KEY). See packaging/SIGNING.md."
               exit 1
             fi
-            echo "::warning::The updater keys are not set: this build cannot update itself."
           fi
           node -e 'require("fs").writeFileSync("app/release.conf.json", JSON.stringify({plugins:{updater:{pubkey:process.env.PUBKEY||""}}}))'
 

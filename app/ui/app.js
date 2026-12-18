@@ -267,7 +267,7 @@ ACT.rdiscard = async (el) => {
   RENDER();
 };
 ACT.install = async (el) => {
-  if (await invoke("jobs_running")) { H.updateMsg = t("update_busy"); RENDER(); return; }
+  if (!(await invoke("update_begin"))) { H.updateMsg = t("update_busy"); RENDER(); return; }
   el.disabled = true;
   H.updateMsg = t("installing");
   RENDER();
@@ -275,6 +275,7 @@ ACT.install = async (el) => {
     await H.update.downloadAndInstall();
     await T.process.relaunch();
   } catch {
+    await invoke("update_release").catch(() => {});
     H.updateMsg = t("update_err");
     RENDER();
   }
@@ -893,10 +894,13 @@ ACT.scheck = async () => {
   settingsRender();
 };
 ACT.sinstall = async () => {
-  if (await invoke("jobs_running")) { SET.updateMsg = t("update_busy"); settingsRender(); return; }
+  if (!(await invoke("update_begin"))) { SET.updateMsg = t("update_busy"); settingsRender(); return; }
   SET.updateMsg = t("installing");
   settingsRender();
-  try { await SET.update.downloadAndInstall(); await T.process.relaunch(); } catch { SET.updateMsg = t("update_err"); settingsRender(); }
+  try { await SET.update.downloadAndInstall(); await T.process.relaunch(); } catch {
+    await invoke("update_release").catch(() => {});
+    SET.updateMsg = t("update_err"); settingsRender();
+  }
 };
 
 // ------------------------------------------------------------------- boot

@@ -284,13 +284,18 @@ fn handle(app: &AppHandle, args: Vec<String>, cwd: PathBuf) {
 
 fn start(app: &AppHandle, mode: Mode, sources: Vec<PathBuf>, dest: PathBuf) {
     let state = app_state(app);
+    if let Err(e) = state.jobs.ensure_launchable() {
+        message(app, &e);
+        return;
+    }
     remember(app, &dest);
     let spec = jobs::spec_for(app, &sources, &dest, mode);
     let entry = state
         .jobs
         .create(Stage::Waiting, mode, sources, Some(dest), &state.settings());
     open_job(app, &entry);
-    if let Err(e) = jobs::launch(app, entry, spec, None, jobs::LaunchFrom::New) {
+    if let Err(e) = jobs::launch(app, entry.clone(), spec, None, jobs::LaunchFrom::New) {
+        state.jobs.remove(entry.id);
         eprintln!("{e}");
     }
 }
@@ -446,6 +451,7 @@ fn job_new(app: AppHandle, sources: Vec<String>, dest: String, mode: Mode) {
 #[tauri::command]
 fn job_start(app: AppHandle, id: u64, dest: String, mode: Mode, dont_ask: bool) -> Res<()> {
     let state = app_state(&app);
+    state.jobs.ensure_launchable()?;
     let entry = state.jobs.get(id).ok_or("no such job")?;
     if dont_ask {
         let mut s = state.settings.lock().unwrap();
@@ -507,6 +513,7 @@ fn job_answer(app: AppHandle, id: u64, seq: u64, answer: serde_json::Value) -> R
 /// Tries the failed files again in the same window: all, or one (`src`).
 #[tauri::command]
 fn job_retry(app: AppHandle, id: u64, src: Option<String>) -> Res<()> {
+    app_state(&app).jobs.ensure_launchable()?;
     let entry = app_state(&app).jobs.get(id).ok_or("no such job")?;
     let items = jobs::retry_items(&entry, src.as_deref());
     if items.is_empty() {
@@ -558,6 +565,18 @@ fn jobs_running(app: AppHandle) -> bool {
     jobs::running_count(&app_state(&app).jobs) > 0
 }
 
+/// Claims the updater gate if no job is waiting, running, or confirming.
+#[tauri::command]
+fn update_begin(app: AppHandle) -> bool {
+    app_state(&app).jobs.begin_update()
+}
+
+/// Releases the updater gate when the update failed or was cancelled.
+#[tauri::command]
+fn update_release(app: AppHandle) {
+    app_state(&app).jobs.release_update();
+}
+
 #[tauri::command]
 fn history_list(app: AppHandle) -> Vec<history::Entry> {
     app_state(&app).history.list()
@@ -571,6 +590,7 @@ fn history_clear(app: AppHandle) {
 #[tauri::command]
 fn history_repeat(app: AppHandle, id: u64) -> Res<()> {
     let state = app_state(&app);
+    state.jobs.ensure_launchable()?;
     let h = state.history.get(id).ok_or("not in history")?;
     let s = state.settings();
     let word = i18n::copy_word(Lang::resolve(&s.lang));
@@ -589,13 +609,17 @@ fn history_repeat(app: AppHandle, id: u64) -> Res<()> {
         &s,
     );
     open_job(&app, &entry);
-    jobs::launch(&app, entry, spec, None, jobs::LaunchFrom::New)?;
+    if let Err(e) = jobs::launch(&app, entry.clone(), spec, None, jobs::LaunchFrom::New) {
+        state.jobs.remove(entry.id);
+        return Err(e);
+    }
     Ok(())
 }
 
 #[tauri::command]
 fn resume_start(app: AppHandle, id: u64) -> Res<()> {
     let state = app_state(&app);
+    state.jobs.ensure_launchable()?;
     let (saved, _) = jobs::interrupted(&state.data_dir)
         .into_iter()
         .find(|(s, _)| s.id == id)
@@ -609,13 +633,16 @@ fn resume_start(app: AppHandle, id: u64) -> Res<()> {
         &state.settings(),
     );
     open_job(&app, &entry);
-    jobs::launch(
+    if let Err(e) = jobs::launch(
         &app,
-        entry,
+        entry.clone(),
         saved.spec,
         Some((saved.id, saved.started)),
         jobs::LaunchFrom::New,
-    )?;
+    ) {
+        state.jobs.remove(entry.id);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -717,6 +744,8 @@ pub fn run() {
             open_folder,
             open_url,
             jobs_running,
+            update_begin,
+            update_release,
             history_list,
             history_clear,
             history_repeat,

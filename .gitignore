@@ -1,7 +1,6 @@
 /target
 node_modules/
 *.copyit-part
-node_modules/
 /app/src-tauri/gen/
 /.screens/
 /app/release.conf.json
