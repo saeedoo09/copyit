@@ -61,8 +61,15 @@ jobs:
         env:
           PUBKEY: ${{ vars.UPDATER_PUBKEY || secrets.UPDATER_PUBKEY }}
         run: |
-          if [[ "$UPDATER" != true ]]; then
-            echo "::warning::UPDATER_PUBKEY is not set: this build cannot update itself."
+          echo "UPDATER_PUBKEY found: $UPDATER"
+          echo "TAURI_SIGNING_PRIVATE_KEY found: $HAS_UPDATER_KEY"
+          if [[ "$UPDATER" != true || "$HAS_UPDATER_KEY" != true ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              # A release without them could never update itself: stop here.
+              echo "::error::The updater keys are missing (UPDATER_PUBKEY: $UPDATER, TAURI_SIGNING_PRIVATE_KEY: $HAS_UPDATER_KEY). See packaging/SIGNING.md."
+              exit 1
+            fi
+            echo "::warning::The updater keys are not set: this build cannot update itself."
           fi
           node -e 'require("fs").writeFileSync("app/release.conf.json", JSON.stringify({plugins:{updater:{pubkey:process.env.PUBKEY||""}}}))'
 
