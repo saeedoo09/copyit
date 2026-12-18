@@ -59,7 +59,8 @@ pub fn same_folder_copy(
 
 /// The hidden file a copy is written to before it gets its real name.
 /// Short and fixed for a given source and destination, so two plan entries
-/// never share one and a resumed job reuses it.
+/// never share one. A resumed job starts the file again from the beginning
+/// (it is truncated), so nothing from the old partial is reused.
 pub fn partial_path(src: &Path, dst: &Path) -> PathBuf {
     let mut hasher = blake3::Hasher::new();
     let s = src.as_os_str().as_encoded_bytes();

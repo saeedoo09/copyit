@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
@@ -74,6 +74,33 @@ struct State {
     when_done: String,
     verify: bool,
     shutdown_at: Option<u64>,
+    /// A worker has been started for this entry and has not cleaned up yet.
+    active: bool,
+}
+
+impl State {
+    /// Validates a launch request and moves the entry to `Waiting` atomically.
+    /// Any second launch on the same entry is rejected here.
+    fn begin(&mut self, from: LaunchFrom) -> Result<(), String> {
+        if self.active {
+            return Err("this job is already running".into());
+        }
+        let allowed = match from {
+            LaunchFrom::New => self.stage == Stage::Waiting,
+            LaunchFrom::Start => matches!(self.stage, Stage::Confirm | Stage::Cut),
+            LaunchFrom::Retry => self.stage == Stage::Done && !self.failed.is_empty(),
+        };
+        if !allowed {
+            return Err(match from {
+                LaunchFrom::New => "this job has already been started".into(),
+                LaunchFrom::Start => "the job can only start from the confirm or cut step".into(),
+                LaunchFrom::Retry => "retry needs a finished job with failed files".into(),
+            });
+        }
+        self.stage = Stage::Waiting;
+        self.active = true;
+        Ok(())
+    }
 }
 
 pub struct Entry {
@@ -111,6 +138,17 @@ pub struct Poll {
     shutdown_at: Option<u64>,
 }
 
+/// Where a launch request comes from; each has its own allowed stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchFrom {
+    /// A fresh entry created for a job that starts at once.
+    New,
+    /// The Start button in a Confirm or Cut window.
+    Start,
+    /// Retry in a Done window that has failed files.
+    Retry,
+}
+
 /// One running job per drive at a time, when the setting is on.
 #[derive(Default)]
 struct Drives {
@@ -137,7 +175,7 @@ impl Drives {
         }
     }
     fn release(&self, keys: &[String]) {
-        let mut busy = self.busy.lock().unwrap();
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         for k in keys {
             busy.remove(k);
         }
@@ -190,6 +228,7 @@ impl Jobs {
                 when_done: s.when_done.clone(),
                 verify: s.verify,
                 shutdown_at: None,
+                active: false,
             }),
             cv: Condvar::new(),
             cancel: AtomicBool::new(false),
@@ -312,7 +351,7 @@ impl Journal {
         let dir = dir.join("jobs");
         let _ = fs::create_dir_all(&dir);
         if let Ok(b) = serde_json::to_vec(saved) {
-            let _ = fs::write(dir.join(format!("{}.json", saved.id)), b);
+            let _ = write_atomic(&dir.join(format!("{}.json", saved.id)), &b);
         }
         let done = OpenOptions::new()
             .create(true)
@@ -327,19 +366,57 @@ impl Journal {
     }
     fn update(&self, saved: &Saved) {
         if let Ok(b) = serde_json::to_vec(saved) {
-            let _ = fs::write(self.dir.join(format!("{}.json", self.id)), b);
+            let _ = write_atomic(&self.dir.join(format!("{}.json", self.id)), &b);
         }
     }
     fn done(&self, src: &Path) {
-        if let Some(f) = self.done.lock().unwrap().as_mut() {
-            let _ = writeln!(f, "{}", src.to_string_lossy());
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = done.as_mut() {
+            if writeln!(f, "{}", src.to_string_lossy()).is_ok() {
+                let _ = f.sync_data();
+            }
         }
     }
     fn remove(&self) {
-        self.done.lock().unwrap().take();
+        let _ = self.done.lock().unwrap_or_else(|e| e.into_inner()).take();
         let _ = fs::remove_file(self.dir.join(format!("{}.json", self.id)));
         let _ = fs::remove_file(self.dir.join(format!("{}.done", self.id)));
     }
+}
+
+/// Writes through a temp file in the same folder, syncs it, then replaces
+/// the real file with an atomic rename.
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let write = || -> io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    };
+    if let Err(e) = write() {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Keeps an unreadable journal beside the real ones instead of deleting it.
+fn quarantine(path: &Path) {
+    let mut target = path.with_extension("json.corrupt");
+    let mut n = 1u32;
+    while target.exists() {
+        target = path.with_extension(format!("json.corrupt.{n}"));
+        n += 1;
+    }
+    let _ = fs::rename(path, target);
 }
 
 /// Interrupted jobs, with how far each got.
@@ -354,11 +431,11 @@ pub fn interrupted(data: &Path) -> Vec<(Saved, u64)> {
         if p.extension().and_then(|x| x.to_str()) != Some("json") {
             continue;
         }
-        let Some(mut saved) = fs::read(&p)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
-        else {
-            let _ = fs::remove_file(&p);
+        let Some(bytes) = fs::read(&p).ok() else {
+            continue;
+        };
+        let Some(mut saved) = serde_json::from_slice::<Saved>(&bytes).ok() else {
+            quarantine(&p);
             continue;
         };
         if let Ok(f) = File::open(p.with_extension("done")) {
@@ -377,8 +454,27 @@ pub fn interrupted(data: &Path) -> Vec<(Saved, u64)> {
 
 pub fn discard(data: &Path, id: u64) {
     let dir = data.join("jobs");
-    let _ = fs::remove_file(dir.join(format!("{id}.json")));
+    let json = dir.join(format!("{id}.json"));
+    if let Some(saved) = fs::read(&json)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
+    {
+        clean_partials(&saved.spec.items);
+    }
+    let _ = fs::remove_file(json);
     let _ = fs::remove_file(dir.join(format!("{id}.done")));
+}
+
+/// Deletes the hidden partial files a plan could have left behind.
+/// Missing files are expected and ignored.
+fn clean_partials(items: &[Item]) {
+    for it in items {
+        remove_partial(&it.src, &it.dst);
+    }
+}
+
+fn remove_partial(src: &Path, dst: &Path) {
+    let _ = fs::remove_file(copyit_core::naming::partial_path(src, dst));
 }
 
 // ------------------------------------------------------------------ running
@@ -386,7 +482,7 @@ pub fn discard(data: &Path, id: u64) {
 struct Asker {
     app: AppHandle,
     entry: Arc<Entry>,
-    journal: Journal,
+    journal: Arc<Journal>,
 }
 
 impl Asker {
@@ -523,19 +619,22 @@ pub fn launch(
     entry: Arc<Entry>,
     mut spec: JobSpec,
     resumed_from: Option<(u64, u64)>,
-) {
+    from: LaunchFrom,
+) -> Result<(), String> {
     let app = app.clone();
     {
-        let mut st = entry.state.lock().unwrap();
+        let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.begin(from)?;
         spec.options.verify = st.verify;
         st.mode = spec.mode;
-        st.stage = Stage::Waiting;
         st.summary = None;
         st.start_error = None;
         st.failed.clear();
         st.recent.clear();
         st.job = None;
         st.shutdown_at = None;
+        st.answer = None;
+        st.question = None;
         if st.dest.is_none() {
             st.dest = spec
                 .items
@@ -547,38 +646,60 @@ pub fn launch(
     }
     entry.cancel.store(false, Relaxed);
 
-    std::thread::spawn(move || {
+    let spawn_entry = entry.clone();
+    let spawned = std::thread::Builder::new().spawn(move || {
         let state = app.state::<App>();
         let jobs = &state.jobs;
+        let mut guard = Cleanup {
+            jobs,
+            entry: &entry,
+            keys: vec![],
+            acquired: false,
+            counted: false,
+            awake: false,
+            journal: None,
+            finished: false,
+        };
         let settings = state.settings();
-        let keys = if settings.queue_per_drive {
+        guard.keys = if settings.queue_per_drive {
             volumes(&spec)
         } else {
             vec![]
         };
         let cancelled = || entry.cancel.load(Relaxed);
-        if !jobs.drives.acquire(&keys, &cancelled) {
-            let mut st = entry.state.lock().unwrap();
+        if !jobs.drives.acquire(&guard.keys, &cancelled) {
+            let summary = empty_summary(&entry, &spec);
+            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             st.stage = Stage::Done;
-            st.summary = Some(empty_summary(&entry, &spec));
+            st.summary = Some(summary);
             return;
         }
+        guard.acquired = true;
 
         let (id, started) = resumed_from.unwrap_or((entry.id, now_secs()));
         let job = Arc::new(Job::new(spec.clone()));
         {
-            let mut st = entry.state.lock().unwrap();
+            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             st.job = Some(job.clone());
             st.stage = Stage::Running;
         }
         if cancelled() {
             job.cancel();
         }
-        if jobs.running.fetch_add(1, Relaxed) == 0 {
+        let previous = jobs.running.fetch_add(1, Relaxed);
+        guard.counted = true;
+        if previous == 0 {
             platform::set_run_once(true);
         }
+        guard.awake = true;
         platform::keep_awake(true);
-        let dest = entry.state.lock().unwrap().dest.clone().unwrap_or_default();
+        let dest = entry
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dest
+            .clone()
+            .unwrap_or_default();
         let mut saved = Saved {
             id,
             started,
@@ -587,7 +708,8 @@ pub fn launch(
             files_total: 0,
             bytes_total: 0,
         };
-        let journal = Journal::create(&state.data_dir, &saved);
+        let journal = Arc::new(Journal::create(&state.data_dir, &saved));
+        guard.journal = Some(journal.clone());
         let asker = Asker {
             app: app.clone(),
             entry: entry.clone(),
@@ -595,38 +717,104 @@ pub fn launch(
         };
 
         let mut noted = false;
-        let result = std::thread::scope(|s| {
-            let worker = s.spawn(|| job.run(&asker));
-            // Record the totals once they are known, for the resume prompt.
-            while !worker.is_finished() {
-                std::thread::sleep(Duration::from_millis(200));
-                let snap = job.snapshot();
-                if !noted && snap.phase != copyit_core::Phase::Scanning {
-                    saved.files_total = snap.files_total;
-                    saved.bytes_total = snap.bytes_total;
-                    asker.journal.update(&saved);
-                    noted = true;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::thread::scope(|s| {
+                let worker = s.spawn(|| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run(&asker)))
+                });
+                // Record the totals once they are known, for the resume prompt.
+                while !worker.is_finished() {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let snap = job.snapshot();
+                    if !noted && snap.phase != copyit_core::Phase::Scanning {
+                        saved.files_total = snap.files_total;
+                        saved.bytes_total = snap.bytes_total;
+                        asker.journal.update(&saved);
+                        noted = true;
+                    }
                 }
-            }
-            worker.join().expect("job thread")
-        });
+                match worker.join() {
+                    Ok(Ok(Ok(summary))) => RunOutcome::Finished(summary),
+                    Ok(Ok(Err(e))) => RunOutcome::StartError(e),
+                    Ok(Err(_)) | Err(_) => RunOutcome::Panicked,
+                }
+            })
+        }))
+        .unwrap_or(RunOutcome::Panicked);
 
-        platform::keep_awake(false);
-        jobs.drives.release(&keys);
-        asker.journal.remove();
-        if jobs.running.fetch_sub(1, Relaxed) == 1 {
-            platform::set_run_once(false);
-        }
-
+        guard.finished = true;
+        drop(guard);
+        clean_entry_partials(&entry, &spec.items);
         match result {
-            Ok(summary) => finish(&app, &entry, &spec, started, summary, &dest),
-            Err(e) => {
-                let mut st = entry.state.lock().unwrap();
-                st.stage = Stage::Error;
-                st.start_error = Some(e);
-            }
+            RunOutcome::Finished(summary) => finish(&app, &entry, &spec, started, summary, &dest),
+            RunOutcome::StartError(e) => set_start_error(&entry, Some(e)),
+            RunOutcome::Panicked => set_start_error(&entry, None),
         }
     });
+    if let Err(e) = spawned {
+        let mut st = spawn_entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stage = Stage::Error;
+        st.active = false;
+        return Err(format!("could not start the job thread: {e}"));
+    }
+    Ok(())
+}
+
+enum RunOutcome {
+    Finished(Summary),
+    StartError(StartError),
+    Panicked,
+}
+
+/// Cleans up everything a worker could have held, even while unwinding.
+struct Cleanup<'a> {
+    jobs: &'a Jobs,
+    entry: &'a Entry,
+    keys: Vec<String>,
+    acquired: bool,
+    counted: bool,
+    awake: bool,
+    journal: Option<Arc<Journal>>,
+    finished: bool,
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        if self.awake {
+            platform::keep_awake(false);
+        }
+        if self.acquired {
+            self.jobs.drives.release(&self.keys);
+        }
+        if let Some(j) = &self.journal {
+            j.remove();
+        }
+        if self.counted && self.jobs.running.fetch_sub(1, Relaxed) == 1 {
+            platform::set_run_once(false);
+        }
+        let mut st = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.finished && matches!(st.stage, Stage::Waiting | Stage::Running) {
+            st.stage = Stage::Error;
+        }
+        st.active = false;
+    }
+}
+
+fn set_start_error(entry: &Entry, error: Option<StartError>) {
+    let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.stage = Stage::Error;
+    st.start_error = error;
+}
+
+fn clean_entry_partials(entry: &Entry, items: &[Item]) {
+    clean_partials(items);
+    let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    for row in &st.recent {
+        remove_partial(Path::new(&row.src), Path::new(&row.dst));
+    }
+    for f in &st.failed {
+        remove_partial(Path::new(&f.src), Path::new(&f.dst));
+    }
 }
 
 fn empty_summary(entry: &Entry, spec: &JobSpec) -> history::Entry {
@@ -773,4 +961,227 @@ pub fn retry_items(e: &Entry, only: Option<&str>) -> Vec<Item> {
 
 pub fn running_count(jobs: &Jobs) -> usize {
     jobs.running.load(Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use copyit_core::{FailKind, Options};
+    use std::sync::atomic::AtomicU32;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> TestDir {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let n = N.fetch_add(1, Relaxed);
+            let p =
+                std::env::temp_dir().join(format!("copyit-jobs-test-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            TestDir(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn saved(id: u64, items: Vec<Item>) -> Saved {
+        Saved {
+            id,
+            started: 100,
+            spec: JobSpec {
+                items,
+                mode: Mode::Copy,
+                options: Options::default(),
+                done: Default::default(),
+            },
+            dest: "/dst".into(),
+            files_total: 0,
+            bytes_total: 0,
+        }
+    }
+
+    fn new_entry(jobs: &Jobs, stage: Stage) -> Arc<Entry> {
+        jobs.create(
+            stage,
+            Mode::Copy,
+            vec![],
+            None,
+            &crate::settings::Settings::default(),
+        )
+    }
+
+    #[test]
+    fn launch_guard_checks_stage_and_reentry() {
+        let jobs = Jobs::default();
+        let e = new_entry(&jobs, Stage::Confirm);
+        {
+            let mut st = e.state.lock().unwrap();
+            st.begin(LaunchFrom::Start).unwrap();
+            assert_eq!(st.stage, Stage::Waiting);
+            assert!(st.active);
+            assert!(st.begin(LaunchFrom::Start).is_err());
+            assert!(st.begin(LaunchFrom::New).is_err());
+            assert!(st.begin(LaunchFrom::Retry).is_err());
+        }
+
+        let cut = new_entry(&jobs, Stage::Cut);
+        assert!(cut.state.lock().unwrap().begin(LaunchFrom::Start).is_ok());
+
+        let fresh = new_entry(&jobs, Stage::Waiting);
+        {
+            let mut st = fresh.state.lock().unwrap();
+            st.begin(LaunchFrom::New).unwrap();
+            assert!(st.begin(LaunchFrom::New).is_err());
+        }
+
+        let waiting = new_entry(&jobs, Stage::Waiting);
+        assert!(waiting
+            .state
+            .lock()
+            .unwrap()
+            .begin(LaunchFrom::Start)
+            .is_err());
+
+        let done = new_entry(&jobs, Stage::Done);
+        assert!(done.state.lock().unwrap().begin(LaunchFrom::Retry).is_err());
+        {
+            let mut st = done.state.lock().unwrap();
+            st.failed.push(FailedFile {
+                src: "/src/a".into(),
+                dst: "/dst/a".into(),
+                reason: FailKind::NotFound,
+            });
+            st.begin(LaunchFrom::Retry).unwrap();
+            assert_eq!(st.stage, Stage::Waiting);
+            assert!(st.begin(LaunchFrom::Retry).is_err());
+        }
+    }
+
+    #[test]
+    fn journal_writes_atomically_and_syncs_done() {
+        let dir = TestDir::new();
+        let item = Item {
+            src: "/src/a.txt".into(),
+            dst: "/dst/a.txt".into(),
+        };
+        let mut s = saved(11, vec![item]);
+        let journal = Journal::create(dir.path(), &s);
+        let json = dir.path().join("jobs/11.json");
+        assert!(json.is_file());
+        assert!(!dir.path().join("jobs/11.json.tmp").exists());
+        let parsed: Saved = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+        assert_eq!(parsed.id, 11);
+
+        journal.done(Path::new("/src/a.txt"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("jobs/11.done")).unwrap(),
+            "/src/a.txt\n"
+        );
+
+        s.files_total = 3;
+        s.bytes_total = 4096;
+        journal.update(&s);
+        assert!(!dir.path().join("jobs/11.json.tmp").exists());
+        let parsed: Saved = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+        assert_eq!(parsed.files_total, 3);
+        assert_eq!(parsed.bytes_total, 4096);
+
+        journal.remove();
+        assert!(!json.exists());
+        assert!(!dir.path().join("jobs/11.done").exists());
+    }
+
+    #[test]
+    fn corrupt_journal_is_quarantined() {
+        let dir = TestDir::new();
+        let jobs = dir.path().join("jobs");
+        fs::create_dir_all(&jobs).unwrap();
+        let bad = jobs.join("42.json");
+        fs::write(&bad, b"{ not json").unwrap();
+        assert!(interrupted(dir.path()).is_empty());
+        assert!(!bad.exists());
+        assert_eq!(
+            fs::read(jobs.join("42.json.corrupt")).unwrap(),
+            b"{ not json"
+        );
+    }
+
+    #[test]
+    fn discard_removes_known_partials() {
+        let dir = TestDir::new();
+        let item = Item {
+            src: dir.path().join("a.txt"),
+            dst: dir.path().join("out/a.txt"),
+        };
+        let journal = Journal::create(dir.path(), &saved(7, vec![item.clone()]));
+        let partial = copyit_core::naming::partial_path(&item.src, &item.dst);
+        fs::create_dir_all(partial.parent().unwrap()).unwrap();
+        fs::write(&partial, b"partial").unwrap();
+        assert!(partial.exists());
+        drop(journal);
+
+        discard(dir.path(), 7);
+        assert!(!partial.exists());
+        assert!(!dir.path().join("jobs/7.json").exists());
+        assert!(!dir.path().join("jobs/7.done").exists());
+
+        // A missing partial is not an error.
+        clean_partials(&[item]);
+    }
+
+    #[test]
+    fn panic_cleanup_guard_releases_everything() {
+        let dir = TestDir::new();
+        let jobs = Jobs::default();
+        let entry = new_entry(&jobs, Stage::Waiting);
+        let keys = vec!["C:".to_string()];
+        assert!(jobs.drives.acquire(&keys, &|| false));
+        {
+            let mut st = entry.state.lock().unwrap();
+            st.stage = Stage::Running;
+            st.active = true;
+        }
+        // Keep the count above zero so dropping the last job (which writes
+        // the real RunOnce registry key) is not triggered by the test.
+        jobs.running.store(2, Relaxed);
+        let journal = Arc::new(Journal::create(
+            dir.path(),
+            &saved(
+                9,
+                vec![Item {
+                    src: "/src/a".into(),
+                    dst: "/dst/a".into(),
+                }],
+            ),
+        ));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = Cleanup {
+                jobs: &jobs,
+                entry: &entry,
+                keys: keys.clone(),
+                acquired: true,
+                counted: true,
+                awake: true,
+                journal: Some(journal.clone()),
+                finished: false,
+            };
+            panic!("worker exploded");
+        }));
+        assert!(caught.is_err());
+        assert!(jobs.drives.busy.lock().unwrap().is_empty());
+        assert_eq!(jobs.running.load(Relaxed), 1);
+        assert!(!dir.path().join("jobs/9.json").exists());
+        assert!(!dir.path().join("jobs/9.done").exists());
+        let st = entry.state.lock().unwrap();
+        assert_eq!(st.stage, Stage::Error);
+        assert!(!st.active);
+    }
 }

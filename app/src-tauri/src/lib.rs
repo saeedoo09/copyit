@@ -290,7 +290,9 @@ fn start(app: &AppHandle, mode: Mode, sources: Vec<PathBuf>, dest: PathBuf) {
         .jobs
         .create(Stage::Waiting, mode, sources, Some(dest), &state.settings());
     open_job(app, &entry);
-    jobs::launch(app, entry, spec, None);
+    if let Err(e) = jobs::launch(app, entry, spec, None, jobs::LaunchFrom::New) {
+        eprintln!("{e}");
+    }
 }
 
 fn remember(app: &AppHandle, dest: &Path) {
@@ -462,7 +464,7 @@ fn job_start(app: AppHandle, id: u64, dest: String, mode: Mode, dont_ask: bool) 
         .map(PathBuf::from)
         .collect::<Vec<_>>();
     let spec = jobs::spec_for(&app, &sources, &dest, mode);
-    jobs::launch(&app, entry, spec, None);
+    jobs::launch(&app, entry, spec, None, jobs::LaunchFrom::Start)?;
     Ok(())
 }
 
@@ -508,7 +510,7 @@ fn job_retry(app: AppHandle, id: u64, src: Option<String>) -> Res<()> {
     let entry = app_state(&app).jobs.get(id).ok_or("no such job")?;
     let items = jobs::retry_items(&entry, src.as_deref());
     if items.is_empty() {
-        return Ok(());
+        return Err("there are no failed files to retry".into());
     }
     let mode = jobs::poll(&entry).mode;
     let s = app_state(&app).settings();
@@ -519,7 +521,7 @@ fn job_retry(app: AppHandle, id: u64, src: Option<String>) -> Res<()> {
         options: s.options(word),
         done: Default::default(),
     };
-    jobs::launch(&app, entry, spec, None);
+    jobs::launch(&app, entry, spec, None, jobs::LaunchFrom::Retry)?;
     Ok(())
 }
 
@@ -587,7 +589,7 @@ fn history_repeat(app: AppHandle, id: u64) -> Res<()> {
         &s,
     );
     open_job(&app, &entry);
-    jobs::launch(&app, entry, spec, None);
+    jobs::launch(&app, entry, spec, None, jobs::LaunchFrom::New)?;
     Ok(())
 }
 
@@ -607,7 +609,13 @@ fn resume_start(app: AppHandle, id: u64) -> Res<()> {
         &state.settings(),
     );
     open_job(&app, &entry);
-    jobs::launch(&app, entry, saved.spec, Some((saved.id, saved.started)));
+    jobs::launch(
+        &app,
+        entry,
+        saved.spec,
+        Some((saved.id, saved.started)),
+        jobs::LaunchFrom::New,
+    )?;
     Ok(())
 }
 
