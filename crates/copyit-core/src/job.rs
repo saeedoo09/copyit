@@ -5,12 +5,12 @@ use crate::progress::{Phase, Progress, Snapshot, Stage};
 use crate::scan::{self, FilePlan, Plan};
 use crate::{
     naming, platform, Conflict, ConflictAnswer, ConflictChoice, ConflictPolicy, Delegate,
-    ErrorAnswer, ErrorPolicy, Event, Failure, FileInfo, JobSpec, Mode, Outcome, SkipReason,
-    SpaceAnswer, StartError, Summary,
+    ErrorAnswer, ErrorPolicy, Event, FailKind, Failure, FileInfo, JobSpec, Mode, Outcome,
+    SkipReason, SpaceAnswer, StartError, Summary,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -155,17 +155,11 @@ impl Job {
             conflicts: plan.conflicts,
         });
 
-        let same_volume: Vec<bool> = plan
-            .items
-            .iter()
-            .map(|it| {
-                let parent = it.dst.parent().unwrap_or(&it.dst);
-                platform::volume_key(&it.src).is_some()
-                    && platform::volume_key(&it.src) == platform::volume_key(parent)
-            })
-            .collect();
+        prepare_destinations(&plan)?;
 
-        if opts.check_space && !self.space_ok(&plan, &same_volume, moving, d) {
+        let same_volume = same_volume_flags(&plan);
+
+        if opts.check_space && !space_ok(&plan, &same_volume, moving, d) {
             self.cancel();
             return Ok(self.summary(&plan, &tally));
         }
@@ -199,8 +193,24 @@ impl Job {
 
         if !self.is_cancelled() {
             for dir in &plan.dirs {
-                if !whole[dir.item] {
-                    let _ = fs::create_dir_all(&dir.dst);
+                if whole[dir.item] {
+                    continue;
+                }
+                // A folder that cannot be made is reported like any other
+                // failure; the files inside it will fail on their own too.
+                if let Err(e) = fs::create_dir_all(&dir.dst) {
+                    let reason = FailKind::from_io(&e);
+                    tally.failed.lock().unwrap().push(Failure {
+                        src: dir.src.clone(),
+                        dst: dir.dst.clone(),
+                        reason,
+                    });
+                    d.event(Event::FileDone {
+                        src: dir.src.clone(),
+                        dst: dir.dst.clone(),
+                        size: 0,
+                        outcome: Outcome::Failed { reason },
+                    });
                 }
             }
         }
@@ -218,10 +228,7 @@ impl Job {
             });
         }
 
-        let workers = opts
-            .parallel
-            .unwrap_or_else(|| self.auto_parallel(&plan))
-            .max(1);
+        let workers = opts.parallel.unwrap_or_else(|| auto_parallel(&plan)).max(1);
         let next = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..workers {
@@ -252,43 +259,6 @@ impl Job {
         self.progress.clock_stop();
         self.progress.set_phase(Phase::Done);
         Ok(self.summary(&plan, &tally))
-    }
-
-    fn auto_parallel(&self, plan: &Plan) -> usize {
-        let (Some(first), true) = (plan.items.first(), plan.files.len() > 1) else {
-            return 1;
-        };
-        let dst = first.dst.parent().unwrap_or(&first.dst);
-        match (platform::is_ssd(&first.src), platform::is_ssd(dst)) {
-            (Some(true), Some(true)) => 4,
-            _ => 1,
-        }
-    }
-
-    fn space_ok(&self, plan: &Plan, same_volume: &[bool], moving: bool, d: &dyn Delegate) -> bool {
-        let need: u64 = plan
-            .files
-            .iter()
-            .filter(|f| !f.done && !(moving && same_volume[f.item]))
-            .map(|f| f.size)
-            .sum();
-        let Some(first) = plan.items.first() else {
-            return true;
-        };
-        let dst = first.dst.parent().unwrap_or(&first.dst);
-        loop {
-            let Some(free) = platform::available_space(dst) else {
-                return true;
-            };
-            if need <= free {
-                return true;
-            }
-            match d.space(need, free) {
-                SpaceAnswer::Retry => continue,
-                SpaceAnswer::StartAnyway => return true,
-                SpaceAnswer::Cancel => return false,
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -565,6 +535,111 @@ fn newer(f: &FilePlan, existing: &fs::Metadata) -> bool {
     }
 }
 
+/// The drive or share a path is on. A destination folder that does not exist
+/// yet is looked up through the nearest folder above it that does, so moving
+/// into a new subfolder still counts as a move on the same drive.
+fn volume_key(path: &Path) -> Option<String> {
+    let mut p = path;
+    loop {
+        if p.exists() {
+            return platform::volume_key(p);
+        }
+        p = p.parent()?;
+    }
+}
+
+/// Whether each item's source and destination are on the same drive, so a
+/// move can rename instead of copy, verify and delete.
+fn same_volume_flags(plan: &Plan) -> Vec<bool> {
+    plan.items
+        .iter()
+        .map(|it| {
+            let parent = it.dst.parent().unwrap_or(&it.dst);
+            match volume_key(&it.src) {
+                Some(key) => Some(key) == volume_key(parent),
+                None => false,
+            }
+        })
+        .collect()
+}
+
+/// Creates each item's destination folder, so a job that cannot write there
+/// stops before it copies anything.
+fn prepare_destinations(plan: &Plan) -> Result<(), StartError> {
+    for it in &plan.items {
+        let Some(dir) = it.dst.parent() else {
+            continue;
+        };
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        fs::create_dir_all(dir).map_err(|e| StartError::BadDestination {
+            code: e.raw_os_error().unwrap_or(0),
+        })?;
+    }
+    Ok(())
+}
+
+/// The room each destination volume still needs, with a path on that volume
+/// to ask about. A move on the same drive only renames, so its files need no
+/// new room.
+fn need_by_volume(
+    plan: &Plan,
+    same_volume: &[bool],
+    moving: bool,
+) -> BTreeMap<String, (PathBuf, u64)> {
+    let mut need: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
+    for f in plan
+        .files
+        .iter()
+        .filter(|f| !f.done && !(moving && same_volume[f.item]))
+    {
+        let dir = f.dst.parent().unwrap_or(&f.dst);
+        let Some(key) = volume_key(dir) else {
+            continue; // no volume to ask about; the copy reports its own errors
+        };
+        need.entry(key).or_insert_with(|| (dir.to_path_buf(), 0)).1 += f.size;
+    }
+    need
+}
+
+/// Asks the user about any destination volume without enough free room.
+/// `false` means the job should stop.
+fn space_ok(plan: &Plan, same_volume: &[bool], moving: bool, d: &dyn Delegate) -> bool {
+    let need = need_by_volume(plan, same_volume, moving);
+    loop {
+        let short = need.iter().find_map(|(_, (dir, bytes))| {
+            let free = platform::available_space(dir)?;
+            (*bytes > free).then_some((*bytes, free))
+        });
+        let Some((bytes, free)) = short else {
+            return true;
+        };
+        match d.space(bytes, free) {
+            SpaceAnswer::Retry => continue,
+            SpaceAnswer::StartAnyway => return true,
+            SpaceAnswer::Cancel => return false,
+        }
+    }
+}
+
+/// How many files to copy at once when the setting does not say: four when
+/// every source and destination is on an SSD, one otherwise.
+fn auto_parallel(plan: &Plan) -> usize {
+    if plan.files.len() < 2 {
+        return 1;
+    }
+    let ssd = |it: &scan::ItemPlan| {
+        let dir = it.dst.parent().unwrap_or(&it.dst);
+        platform::is_ssd(&it.src) == Some(true) && platform::is_ssd(dir) == Some(true)
+    };
+    if plan.items.iter().all(ssd) {
+        4
+    } else {
+        1
+    }
+}
+
 impl Ctx for Job {
     fn checkpoint(&self, index: usize) -> Result<(), Stop> {
         if self.is_cancelled() {
@@ -592,5 +667,80 @@ impl Ctx for Job {
 
     fn stage(&self, index: usize, stage: Stage) {
         self.progress.stage(index, stage);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::{FilePlan, ItemPlan, Plan};
+
+    fn plan(items: Vec<ItemPlan>, files: Vec<FilePlan>) -> Plan {
+        Plan {
+            items,
+            dirs: vec![],
+            files,
+            skipped: vec![],
+            skipped_items: HashSet::new(),
+            bytes: 0,
+            conflicts: 0,
+        }
+    }
+
+    fn file(src: PathBuf, dst: PathBuf, size: u64, item: usize) -> FilePlan {
+        FilePlan {
+            src,
+            dst,
+            size,
+            item,
+            done: false,
+        }
+    }
+
+    #[test]
+    fn same_volume_when_the_destination_folder_does_not_exist_yet() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("photos");
+        fs::create_dir_all(&src).unwrap();
+        let p = plan(
+            vec![ItemPlan {
+                src: src.clone(),
+                dst: t.path().join("new/sub/archive").join("photos"),
+            }],
+            vec![],
+        );
+        assert_eq!(same_volume_flags(&p), vec![true]);
+    }
+
+    #[test]
+    fn space_is_summed_for_every_item_on_a_volume() {
+        let t = tempfile::tempdir().unwrap();
+        let first = t.path().join("one");
+        let second = t.path().join("two");
+        fs::create_dir_all(&first).unwrap();
+        let p = plan(
+            vec![
+                ItemPlan {
+                    src: first.join("a"),
+                    dst: first.join("a"),
+                },
+                ItemPlan {
+                    src: second.join("b"),
+                    dst: second.join("b"),
+                },
+            ],
+            vec![
+                file(first.join("a/1.txt"), first.join("a/1.txt"), 10, 0),
+                file(second.join("b/2.txt"), second.join("b/2.txt"), 32, 1),
+            ],
+        );
+        let need = need_by_volume(&p, &[false, false], false);
+        let key = volume_key(t.path()).unwrap();
+        assert_eq!(need.len(), 1, "both items are on this drive");
+        assert_eq!(need[&key].1, 42);
+        assert!(
+            need_by_volume(&p, &[true, true], true).is_empty(),
+            "a same-drive move needs no new room"
+        );
     }
 }

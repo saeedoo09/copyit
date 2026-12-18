@@ -787,3 +787,54 @@ fn same_volume_move_does_not_move_a_folder_with_skipped_entries() {
     #[cfg(unix)]
     let _ = fs::remove_file(&link);
 }
+
+#[test]
+fn bad_destination_is_a_start_error() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("a.txt");
+    write(&src, b"a");
+    // The folder the file would go into is a regular file.
+    let blocked = t.path().join("out");
+    write(&blocked, b"not a folder");
+    let err = Job::new(JobSpec::into_folder(&[src], &blocked, Mode::Copy, opts()))
+        .run(&skip_all())
+        .unwrap_err();
+    assert!(matches!(err, StartError::BadDestination { .. }), "{err:?}");
+    assert_eq!(fs::read(&blocked).unwrap(), b"not a folder");
+}
+
+#[test]
+fn creates_a_missing_destination_folder_for_a_single_file() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("a.txt");
+    write(&src, b"a");
+    let dest = t.path().join("new/nested");
+    let s = run(
+        JobSpec::into_folder(&[src], &dest, Mode::Copy, opts()),
+        &skip_all(),
+    );
+    assert_eq!(s.files_done, 1);
+    assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"a");
+}
+
+#[test]
+fn move_into_a_missing_destination_folder_renames() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("photos");
+    write(&src.join("1.jpg"), b"1");
+    write(&src.join("sub/2.jpg"), b"2");
+    let dest = t.path().join("archive/2026");
+    let d = skip_all();
+    let s = run(
+        JobSpec::into_folder(&[src.clone()], &dest, Mode::Move, opts()),
+        &d,
+    );
+    assert_eq!(s.files_done, 2);
+    assert_eq!(
+        s.verified, 0,
+        "a same-drive move renames instead of copying"
+    );
+    assert!(d.outcomes().iter().all(|(_, o)| *o == Outcome::Renamed));
+    assert!(!src.exists());
+    assert_eq!(fs::read(dest.join("photos/sub/2.jpg")).unwrap(), b"2");
+}

@@ -889,12 +889,12 @@ fn finish(
     state.history.add(h.clone());
 
     let settings = state.settings();
-    let when_done = {
+    let (when_done, start_error) = {
         let mut st = entry.state.lock().unwrap();
         st.failed = failed.clone();
         st.summary = Some(h);
         st.stage = Stage::Done;
-        st.when_done.clone()
+        (st.when_done.clone(), st.start_error.is_some())
     };
     if settings.sound {
         platform::play_sound(failed.is_empty() && !s.cancelled);
@@ -914,10 +914,16 @@ fn finish(
     };
     asker_like.alert(&title, &body);
 
-    if when_done == "shutdown" && !s.cancelled {
+    if shutdown_after(&when_done, s.cancelled, start_error, failed.len()) {
         platform::shutdown(true);
         entry.state.lock().unwrap().shutdown_at = Some(now_secs() + 60);
     }
+}
+
+/// A finished job shuts the PC down only when the user asked for it and
+/// nothing went wrong: a cancel, a start error or failed files keep it on.
+fn shutdown_after(when_done: &str, cancelled: bool, start_error: bool, failed: usize) -> bool {
+    when_done == "shutdown" && !cancelled && !start_error && failed == 0
 }
 
 struct AlertOnly {
@@ -1063,6 +1069,15 @@ mod tests {
             assert_eq!(st.stage, Stage::Waiting);
             assert!(st.begin(LaunchFrom::Retry).is_err());
         }
+    }
+
+    #[test]
+    fn shutdown_only_after_a_clean_finish() {
+        assert!(shutdown_after("shutdown", false, false, 0));
+        assert!(!shutdown_after("shutdown", true, false, 0), "cancelled");
+        assert!(!shutdown_after("shutdown", false, true, 0), "start error");
+        assert!(!shutdown_after("shutdown", false, false, 1), "failed files");
+        assert!(!shutdown_after("nothing", false, false, 0));
     }
 
     #[test]
