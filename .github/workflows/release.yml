@@ -7,6 +7,7 @@ name: Release
 #
 # Optional settings (Settings → Secrets and variables → Actions):
 #   variable UPDATER_PUBKEY               public key from `tauri signer generate`
+#                                         (a secret of that name works too)
 #   secret   TAURI_SIGNING_PRIVATE_KEY    its private key
 #   secret   TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 #   variable SIGNPATH_ORGANIZATION_ID     code signing (see packaging/SIGNING.md)
@@ -32,7 +33,7 @@ jobs:
         shell: bash
     env:
       SIGNPATH: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
-      UPDATER: ${{ vars.UPDATER_PUBKEY != '' }}
+      UPDATER: ${{ vars.UPDATER_PUBKEY != '' || secrets.UPDATER_PUBKEY != '' }}
       HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
       # The Windows 11 menu works only when its package is signed.
       SHELL_MENU: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && vars.MSIX_PUBLISHER != '' }}
@@ -58,7 +59,7 @@ jobs:
 
       - name: Updater public key
         env:
-          PUBKEY: ${{ vars.UPDATER_PUBKEY }}
+          PUBKEY: ${{ vars.UPDATER_PUBKEY || secrets.UPDATER_PUBKEY }}
         run: |
           if [[ "$UPDATER" != true ]]; then
             echo "::warning::UPDATER_PUBKEY is not set: this build cannot update itself."
