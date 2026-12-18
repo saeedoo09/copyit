@@ -171,6 +171,17 @@ mod imp {
         }
         file.set_times(t)
     }
+
+    /// Renames only when `dst` is free. Without `MOVEFILE_REPLACE_EXISTING`
+    /// the move fails instead of replacing a file created after the check.
+    pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+        let s = wide(src);
+        let d = wide(dst);
+        if unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 // ------------------------------------------------------------------ Unix
@@ -243,9 +254,84 @@ mod imp {
         }
         file.set_times(t)
     }
+
+    /// Atomic rename that fails if `dst` already exists.
+    pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+        use std::ffi::CString;
+        let s = CString::new(src.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path has a NUL byte"))?;
+        let d = CString::new(dst.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path has a NUL byte"))?;
+        #[cfg(target_os = "linux")]
+        {
+            loop {
+                let rc = unsafe {
+                    libc::renameat2(
+                        libc::AT_FDCWD,
+                        s.as_ptr(),
+                        libc::AT_FDCWD,
+                        d.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                };
+                if rc == 0 {
+                    return Ok(());
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            loop {
+                let rc = unsafe { libc::renamex_np(s.as_ptr(), d.as_ptr(), libc::RENAME_EXCL) };
+                if rc == 0 {
+                    return Ok(());
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+        {
+            let _ = (&s, &d);
+            let is_dir = std::fs::symlink_metadata(src)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            if !is_dir {
+                std::fs::hard_link(src, dst)?;
+                std::fs::remove_file(src)?;
+                return Ok(());
+            }
+            if std::fs::symlink_metadata(dst).is_ok() {
+                return Err(io::Error::from_raw_os_error(libc::EEXIST));
+            }
+            std::fs::rename(src, dst)
+        }
+    }
 }
 
 pub use imp::*;
+
+/// Whether a rename failed because the destination already exists.
+pub fn is_already_exists(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::AlreadyExists {
+        return true;
+    }
+    match e.raw_os_error() {
+        #[cfg(windows)]
+        Some(80 | 183) => true, // ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
+        #[cfg(unix)]
+        Some(libc::EEXIST) => true,
+        _ => false,
+    }
+}
 
 /// Sets a folder's dates after its contents are written (writing files
 /// changes the folder's modified date).

@@ -2,6 +2,7 @@
 
 use crate::error::{FailKind, StartError};
 use crate::{naming, Item, JobSpec, Mode};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -35,6 +36,8 @@ pub struct Plan {
     /// Things that are not copied, found while scanning (linked folders,
     /// unreadable folders).
     pub skipped: Vec<(PathBuf, PathBuf, FailKind)>,
+    /// Items whose subtree contains something skipped.
+    pub skipped_items: HashSet<usize>,
     pub bytes: u64,
     pub conflicts: usize,
 }
@@ -55,6 +58,41 @@ fn is_within(inner: &Path, outer: &Path) -> bool {
     i == o || i.starts_with(&(o + "\\"))
 }
 
+/// Finds a destination that is not already planned. Returns `None` when the
+/// same source is already planned at that destination (an overlapping item).
+fn free_dst(
+    claimed: &HashMap<String, String>,
+    src: &Path,
+    dst: &Path,
+    is_dir: bool,
+) -> Option<PathBuf> {
+    let src_key = norm(src);
+    let mut candidate = dst.to_path_buf();
+    loop {
+        let key = norm(&candidate);
+        match claimed.get(&key) {
+            None => return Some(candidate),
+            Some(previous) if *previous == src_key => return None,
+            Some(_) => {
+                candidate = naming::keep_both(&candidate, is_dir, |p| {
+                    fs::symlink_metadata(p).is_ok() || claimed.contains_key(&norm(p))
+                });
+            }
+        }
+    }
+}
+
+fn claim(
+    claimed: &mut HashMap<String, String>,
+    src: &Path,
+    dst: &Path,
+    is_dir: bool,
+) -> Option<PathBuf> {
+    let dst = free_dst(claimed, src, dst, is_dir)?;
+    claimed.insert(norm(&dst), norm(src));
+    Some(dst)
+}
+
 pub fn scan(
     spec: &JobSpec,
     cancelled: &dyn Fn() -> bool,
@@ -68,12 +106,14 @@ pub fn scan(
         dirs: vec![],
         files: vec![],
         skipped: vec![],
+        skipped_items: HashSet::new(),
         bytes: 0,
         conflicts: 0,
     };
+    let mut claimed: HashMap<String, String> = HashMap::new();
     let mut last = Instant::now();
 
-    for Item { src, dst } in &spec.items {
+    'items: for Item { src, dst } in &spec.items {
         let item = plan.items.len();
         let lmeta = match fs::symlink_metadata(src) {
             Ok(m) => m,
@@ -110,7 +150,7 @@ pub fn scan(
                 Mode::Move => continue,
                 Mode::Copy => {
                     dst = naming::same_folder_copy(&dst, is_dir, &spec.options.copy_word, |p| {
-                        fs::symlink_metadata(p).is_ok()
+                        fs::symlink_metadata(p).is_ok() || claimed.contains_key(&norm(p))
                     })
                 }
             }
@@ -119,13 +159,16 @@ pub fn scan(
                 source: src.to_string_lossy().into(),
             });
         }
+        let Some(dst) = free_dst(&claimed, src, &dst, is_dir) else {
+            continue 'items;
+        };
         plan.items.push(ItemPlan {
             src: src.clone(),
             dst: dst.clone(),
         });
 
         if !is_dir {
-            add_file(&mut plan, spec, src.clone(), dst, &meta, item);
+            add_file(&mut plan, &mut claimed, spec, src.clone(), dst, &meta, item);
             continue;
         }
 
@@ -135,6 +178,10 @@ pub fn scan(
             if cancelled() {
                 break;
             }
+            let Some(ddir) = claim(&mut claimed, &sdir, &ddir, true) else {
+                plan.skipped_items.insert(item);
+                continue;
+            };
             plan.dirs.push(DirPlan {
                 src: sdir.clone(),
                 dst: ddir.clone(),
@@ -146,6 +193,7 @@ pub fn scan(
                 Err(e) => {
                     plan.skipped
                         .push((sdir.clone(), ddir.clone(), FailKind::from_io(&e)));
+                    plan.skipped_items.insert(item);
                     continue;
                 }
             };
@@ -158,19 +206,30 @@ pub fn scan(
                     Ok(m) => m,
                     Err(err) => {
                         plan.skipped.push((s, d, FailKind::from_io(&err)));
+                        plan.skipped_items.insert(item);
                         continue;
                     }
                 };
                 if lm.file_type().is_symlink() {
                     match fs::metadata(&s) {
-                        Ok(m) if m.is_dir() => plan.skipped.push((s, d, FailKind::LinkedFolder)),
-                        Ok(m) => add_file(&mut plan, spec, s, d, &m, item),
-                        Err(err) => plan.skipped.push((s, d, FailKind::from_io(&err))),
+                        Ok(m) if m.is_dir() => {
+                            plan.skipped.push((s, d, FailKind::LinkedFolder));
+                            plan.skipped_items.insert(item);
+                        }
+                        Ok(m) => {
+                            if !add_file(&mut plan, &mut claimed, spec, s, d, &m, item) {
+                                plan.skipped_items.insert(item);
+                            }
+                        }
+                        Err(err) => {
+                            plan.skipped.push((s, d, FailKind::from_io(&err)));
+                            plan.skipped_items.insert(item);
+                        }
                     }
                 } else if lm.is_dir() {
                     subdirs.push((s, d, lm));
-                } else {
-                    add_file(&mut plan, spec, s, d, &lm, item);
+                } else if !add_file(&mut plan, &mut claimed, spec, s, d, &lm, item) {
+                    plan.skipped_items.insert(item);
                 }
                 if last.elapsed() > Duration::from_millis(200) {
                     report(plan.files.len() as u64, plan.bytes);
@@ -186,12 +245,16 @@ pub fn scan(
 
 fn add_file(
     plan: &mut Plan,
+    claimed: &mut HashMap<String, String>,
     spec: &JobSpec,
     src: PathBuf,
     dst: PathBuf,
     meta: &Metadata,
     item: usize,
-) {
+) -> bool {
+    let Some(dst) = claim(claimed, &src, &dst, false) else {
+        return false;
+    };
     let done = spec.done.contains(&src);
     let exists = !done && fs::symlink_metadata(&dst).is_ok();
     if exists {
@@ -205,4 +268,5 @@ fn add_file(
         item,
         done,
     });
+    true
 }

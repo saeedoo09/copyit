@@ -105,6 +105,30 @@ impl Job {
         }
     }
 
+    /// Pauses and cancels at the same points as `Ctx::checkpoint`, for work
+    /// that is not one particular file.
+    fn checkpoint_whole(&self) -> Result<(), Stop> {
+        if self.is_cancelled() {
+            return Err(Stop::Cancel);
+        }
+        let mut p = self.paused.lock().unwrap();
+        while *p && !self.is_cancelled() {
+            p = self.wake.wait(p).unwrap();
+        }
+        if self.is_cancelled() {
+            Err(Stop::Cancel)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn has_pending_skip(&self, plan: &Plan, item: usize) -> bool {
+        let skips = self.skips.lock().unwrap();
+        skips
+            .iter()
+            .any(|&i| plan.files.get(i).map(|f| f.item == item).unwrap_or(false))
+    }
+
     pub fn run(&self, d: &dyn Delegate) -> Result<Summary, StartError> {
         let opts = &self.spec.options;
         let moving = self.spec.mode == Mode::Move;
@@ -149,22 +173,35 @@ impl Job {
         self.progress.set_phase(Phase::Copying);
         self.progress.clock_start();
 
-        // A move on one drive: rename whole items when nothing is in the way.
+        // A move on one drive: rename whole folders when nothing is in the way.
         let mut whole = vec![false; plan.items.len()];
         if moving {
             for (i, it) in plan.items.iter().enumerate() {
-                if same_volume[i]
-                    && fs::symlink_metadata(&it.dst).is_err()
-                    && fs::rename(&it.src, &it.dst).is_ok()
+                let is_dir = plan.dirs.iter().any(|d| d.item == i);
+                if !is_dir
+                    || !same_volume[i]
+                    || plan.skipped_items.contains(&i)
+                    || self.has_pending_skip(&plan, i)
                 {
+                    continue;
+                }
+                if self.checkpoint_whole().is_err() {
+                    break;
+                }
+                if self.has_pending_skip(&plan, i) {
+                    continue;
+                }
+                if platform::rename_no_replace(&it.src, &it.dst).is_ok() {
                     whole[i] = true;
                 }
             }
         }
 
-        for dir in &plan.dirs {
-            if !whole[dir.item] {
-                let _ = fs::create_dir_all(&dir.dst);
+        if !self.is_cancelled() {
+            for dir in &plan.dirs {
+                if !whole[dir.item] {
+                    let _ = fs::create_dir_all(&dir.dst);
+                }
             }
         }
         for (src, dst, reason) in &plan.skipped {
@@ -208,7 +245,7 @@ impl Job {
                 let _ = platform::set_dir_times(&dir.dst, &dir.meta);
                 let _ = platform::copy_attributes(&dir.meta, &dir.dst);
             }
-            if moving {
+            if moving && !self.is_cancelled() {
                 let _ = fs::remove_dir(&dir.src); // only if now empty
             }
         }
@@ -291,34 +328,57 @@ impl Job {
         }
 
         let mut dst = f.dst.clone();
-        if let Ok(existing) = fs::symlink_metadata(&dst) {
-            let Some(choice) = self.choose(f, &existing, plan.conflicts, d) else {
-                return; // cancelled
-            };
-            let keep = match choice {
-                ConflictChoice::Replace => true,
-                ConflictChoice::KeepBoth => {
-                    dst = naming::keep_both(&dst, false, |p| fs::symlink_metadata(p).is_ok());
-                    true
-                }
-                ConflictChoice::Skip => false,
-                ConflictChoice::ReplaceIfNewer => newer(f, &existing),
-            };
-            if !keep {
-                self.progress
-                    .file_end(i, f.size, planned_verify, false, false);
-                tally.skipped.fetch_add(1, Relaxed);
-                return done(
-                    Outcome::Skipped {
-                        reason: SkipReason::Exists,
-                    },
-                    &dst,
-                );
-            }
-        }
-
+        let mut replace = false;
+        let mut check_conflict = true;
         let mut attempts = 0;
         loop {
+            if check_conflict {
+                check_conflict = false;
+                if let Ok(existing) = fs::symlink_metadata(&dst) {
+                    let Some(choice) = self.choose(f, &existing, plan.conflicts, d) else {
+                        return; // cancelled
+                    };
+                    match choice {
+                        ConflictChoice::Replace => replace = true,
+                        ConflictChoice::KeepBoth => {
+                            dst =
+                                naming::keep_both(&dst, false, |p| fs::symlink_metadata(p).is_ok());
+                            replace = false;
+                            check_conflict = true;
+                            continue;
+                        }
+                        ConflictChoice::Skip => {
+                            self.progress
+                                .file_end(i, f.size, planned_verify, false, false);
+                            tally.skipped.fetch_add(1, Relaxed);
+                            return done(
+                                Outcome::Skipped {
+                                    reason: SkipReason::Exists,
+                                },
+                                &dst,
+                            );
+                        }
+                        ConflictChoice::ReplaceIfNewer => {
+                            if newer(f, &existing) {
+                                replace = true;
+                            } else {
+                                self.progress
+                                    .file_end(i, f.size, planned_verify, false, false);
+                                tally.skipped.fetch_add(1, Relaxed);
+                                return done(
+                                    Outcome::Skipped {
+                                        reason: SkipReason::Exists,
+                                    },
+                                    &dst,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    replace = false;
+                }
+            }
+
             let verify = self.verify.load(Relaxed) || moving;
             self.progress
                 .file_start(i, f.src.clone(), f.size, planned_verify, verify);
@@ -330,6 +390,7 @@ impl Job {
                 keep_meta: opts.keep_meta,
                 moving,
                 same_volume: same_volume[f.item],
+                replace,
             };
             let reason = match copy::copy_file(self, &req) {
                 Ok(Done::Copied { verified }) => {
@@ -360,6 +421,12 @@ impl Job {
                         },
                         &dst,
                     );
+                }
+                Err(Stop::Collision) => {
+                    self.progress.undo(i);
+                    replace = false;
+                    check_conflict = true;
+                    continue;
                 }
                 Err(Stop::FailFinal(reason)) => reason,
                 Err(Stop::Fail(reason)) => {

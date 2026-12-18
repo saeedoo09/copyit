@@ -58,9 +58,16 @@ pub fn same_folder_copy(
 }
 
 /// The hidden file a copy is written to before it gets its real name.
-/// Short and fixed for a given destination, so a resumed job reuses it.
-pub fn partial_path(dst: &Path) -> PathBuf {
-    let hash = blake3::hash(dst.as_os_str().as_encoded_bytes());
+/// Short and fixed for a given source and destination, so two plan entries
+/// never share one and a resumed job reuses it.
+pub fn partial_path(src: &Path, dst: &Path) -> PathBuf {
+    let mut hasher = blake3::Hasher::new();
+    let s = src.as_os_str().as_encoded_bytes();
+    let d = dst.as_os_str().as_encoded_bytes();
+    hasher.update(&(s.len() as u64).to_le_bytes());
+    hasher.update(s);
+    hasher.update(d);
+    let hash = hasher.finalize();
     let short = &hash.to_hex()[..16];
     dst.parent()
         .unwrap_or(Path::new(""))
@@ -99,6 +106,17 @@ mod tests {
         assert_eq!(
             same_folder_copy(p, false, "نسخة", taken),
             PathBuf::from("/d/report - نسخة (2).docx")
+        );
+    }
+
+    #[test]
+    fn partial_names_differ_by_source() {
+        let a = partial_path(Path::new("/s/a.txt"), Path::new("/d/x.txt"));
+        let b = partial_path(Path::new("/s/b.txt"), Path::new("/d/x.txt"));
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            partial_path(Path::new("/s/a.txt"), Path::new("/d/x.txt"))
         );
     }
 }

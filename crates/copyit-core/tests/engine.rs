@@ -518,3 +518,272 @@ fn skip_the_current_file() {
             reason: SkipReason::User
         }));
 }
+
+#[test]
+fn duplicate_basenames_are_kept_apart() {
+    let t = tempfile::tempdir().unwrap();
+    let a = t.path().join("a");
+    let b = t.path().join("b");
+    write(&a.join("report.txt"), b"from a");
+    write(&b.join("report.txt"), b"from b");
+    let dest = t.path().join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let d = skip_all();
+    let s = run(
+        JobSpec::into_folder(
+            &[a.join("report.txt"), b.join("report.txt")],
+            &dest,
+            Mode::Copy,
+            Options {
+                parallel: Some(2),
+                ..opts()
+            },
+        ),
+        &d,
+    );
+    assert_eq!(s.files_done, 2);
+    assert!(s.failed.is_empty());
+    assert_eq!(fs::read(dest.join("report.txt")).unwrap(), b"from a");
+    assert_eq!(fs::read(dest.join("report (2).txt")).unwrap(), b"from b");
+    assert!(no_partials(&dest));
+}
+
+#[test]
+fn overlapping_sources_do_not_copy_the_same_file_twice() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("folder");
+    write(&src.join("a.txt"), b"a");
+    write(&src.join("b.txt"), b"b");
+    let dest = t.path().join("out");
+    let spec = JobSpec {
+        items: vec![
+            Item {
+                src: src.clone(),
+                dst: dest.join("folder"),
+            },
+            Item {
+                src: src.join("a.txt"),
+                dst: dest.join("folder/a.txt"),
+            },
+        ],
+        mode: Mode::Copy,
+        options: opts(),
+        done: Default::default(),
+    };
+    let d = skip_all();
+    let s = run(spec, &d);
+    assert_eq!(s.files_done, 2);
+    assert_eq!(fs::read(dest.join("folder/a.txt")).unwrap(), b"a");
+    assert_eq!(fs::read(dest.join("folder/b.txt")).unwrap(), b"b");
+    assert!(fs::symlink_metadata(dest.join("folder/a (2).txt")).is_err());
+    assert!(no_partials(&dest));
+}
+
+#[test]
+fn rename_no_replace_refuses_to_overwrite() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("new.txt");
+    let dst = t.path().join("existing.txt");
+    write(&src, b"new");
+    write(&dst, b"old");
+    let err = copyit_core::platform::rename_no_replace(&src, &dst).unwrap_err();
+    assert!(copyit_core::platform::is_already_exists(&err));
+    assert_eq!(fs::read(&dst).unwrap(), b"old");
+    assert_eq!(fs::read(&src).unwrap(), b"new");
+
+    let free = t.path().join("free.txt");
+    copyit_core::platform::rename_no_replace(&src, &free).unwrap();
+    assert_eq!(fs::read(&free).unwrap(), b"new");
+    assert!(!src.exists());
+}
+
+#[test]
+fn a_file_created_before_finalize_is_not_overwritten() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("a.txt");
+    write(&src, &pattern(100_000, 7));
+    let dest = t.path().join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let dst = dest.join("a.txt");
+    let o = Options {
+        on_conflict: ConflictPolicy::Always(ConflictChoice::KeepBoth),
+        ..opts()
+    };
+    let job = Arc::new(Job::new(JobSpec::into_folder(
+        &[src.clone()],
+        &dest,
+        Mode::Copy,
+        o,
+    )));
+    job.pause();
+    let j = job.clone();
+    let d = Arc::new(skip_all());
+    let d2 = d.clone();
+    let h = std::thread::spawn(move || j.run(&*d2).unwrap());
+    while job.snapshot().current.is_empty() {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    fs::write(&dst, b"late file").unwrap();
+    job.resume();
+    let s = h.join().unwrap();
+    assert_eq!(s.files_done, 1);
+    assert_eq!(fs::read(&dst).unwrap(), b"late file");
+    assert_eq!(
+        fs::read(dest.join("a (2).txt")).unwrap(),
+        pattern(100_000, 7)
+    );
+    assert!(no_partials(&dest));
+}
+
+#[test]
+fn same_volume_move_waits_and_keeps_source_when_cancelled() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("photos");
+    write(&src.join("1.jpg"), b"1");
+    let dest = t.path().join("archive");
+    fs::create_dir_all(&dest).unwrap();
+    let job = Arc::new(Job::new(JobSpec::into_folder(
+        &[src.clone()],
+        &dest,
+        Mode::Move,
+        opts(),
+    )));
+    job.pause();
+    let j = job.clone();
+    let d = Arc::new(skip_all());
+    let d2 = d.clone();
+    let h = std::thread::spawn(move || j.run(&*d2).unwrap());
+    while job.snapshot().phase != Phase::Copying {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    job.cancel();
+    let s = h.join().unwrap();
+    assert!(s.cancelled);
+    assert!(
+        src.join("1.jpg").exists(),
+        "a cancelled move keeps the source"
+    );
+    assert!(!dest.join("photos/1.jpg").exists());
+}
+
+#[test]
+fn same_volume_move_honors_cancel_before_renaming_file() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("photo.jpg");
+    write(&src, b"photo");
+    let dest = t.path().join("archive");
+    fs::create_dir_all(&dest).unwrap();
+    let job = Arc::new(Job::new(JobSpec::into_folder(
+        &[src.clone()],
+        &dest,
+        Mode::Move,
+        opts(),
+    )));
+    job.pause();
+    let j = job.clone();
+    let d = Arc::new(skip_all());
+    let d2 = d.clone();
+    let h = std::thread::spawn(move || j.run(&*d2).unwrap());
+    while job.snapshot().current.is_empty() {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    job.cancel();
+    let s = h.join().unwrap();
+    assert!(s.cancelled);
+    assert!(src.exists(), "a cancelled move keeps the source");
+    assert!(!dest.join("photo.jpg").exists());
+}
+
+#[test]
+fn same_volume_move_honors_skip_before_renaming_file() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("photo.jpg");
+    write(&src, b"photo");
+    let dest = t.path().join("archive");
+    fs::create_dir_all(&dest).unwrap();
+    let job = Arc::new(Job::new(JobSpec::into_folder(
+        &[src.clone()],
+        &dest,
+        Mode::Move,
+        opts(),
+    )));
+    job.pause();
+    let j = job.clone();
+    let d = Arc::new(skip_all());
+    let d2 = d.clone();
+    let h = std::thread::spawn(move || j.run(&*d2).unwrap());
+    let index = loop {
+        if let Some(c) = job.snapshot().current.first() {
+            break c.index;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    job.skip(index);
+    job.resume();
+    let s = h.join().unwrap();
+    assert_eq!(s.skipped, 1);
+    assert_eq!(s.files_done, 0);
+    assert!(src.exists(), "a skipped move keeps the source");
+    assert!(!dest.join("photo.jpg").exists());
+}
+
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("cmd")
+        .raw_arg(format!(
+            "/C mklink /J \"{}\" \"{}\"",
+            link.display(),
+            target.display()
+        ))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn link_dir(_target: &Path, _link: &Path) -> bool {
+    false
+}
+
+#[test]
+fn same_volume_move_does_not_move_a_folder_with_skipped_entries() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("photos");
+    write(&src.join("one.txt"), b"one");
+    let outside = t.path().join("outside");
+    write(&outside.join("inside.txt"), b"inside");
+    let link = src.join("linked");
+    if !link_dir(&outside, &link) {
+        return; // no link permission here
+    }
+    let dest = t.path().join("archive");
+    fs::create_dir_all(&dest).unwrap();
+    let d = skip_all();
+    let s = run(
+        JobSpec::into_folder(&[src.clone()], &dest, Mode::Move, opts()),
+        &d,
+    );
+    assert_eq!(fs::read(dest.join("photos/one.txt")).unwrap(), b"one");
+    assert!(
+        fs::symlink_metadata(dest.join("photos/linked")).is_err(),
+        "the skipped linked folder is not moved"
+    );
+    assert!(
+        fs::symlink_metadata(&link).is_ok(),
+        "the skipped linked folder stays in the source"
+    );
+    assert!(s.failed.iter().any(|f| f.reason == FailKind::LinkedFolder));
+    assert!(!src.join("one.txt").exists());
+    #[cfg(windows)]
+    let _ = fs::remove_dir(&link);
+    #[cfg(unix)]
+    let _ = fs::remove_file(&link);
+}

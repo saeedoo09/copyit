@@ -15,6 +15,8 @@ const CHUNK: usize = 1 << 20;
 pub enum Stop {
     Cancel,
     Skip,
+    /// The destination appeared after the conflict check.
+    Collision,
     /// Worth another try, depending on the policy.
     Fail(FailKind),
     /// The copy is in place but the original could not be deleted (move).
@@ -45,6 +47,8 @@ pub struct Req<'a> {
     pub moving: bool,
     /// Source and destination are on the same drive, so a move can rename.
     pub same_volume: bool,
+    /// Overwriting was explicitly chosen for this destination.
+    pub replace: bool,
 }
 
 pub enum Done {
@@ -69,18 +73,26 @@ fn is_cross_device(e: &io::Error) -> bool {
 }
 
 pub fn copy_file(ctx: &dyn Ctx, r: &Req) -> Result<Done, Stop> {
-    let src_meta = fs::metadata(r.src)?;
-
     if r.moving && r.same_volume {
-        platform::make_writable(r.dst);
-        match fs::rename(r.src, r.dst) {
+        ctx.checkpoint(r.index)?;
+        if r.replace {
+            platform::make_writable(r.dst);
+        }
+        let renamed = if r.replace {
+            fs::rename(r.src, r.dst)
+        } else {
+            platform::rename_no_replace(r.src, r.dst)
+        };
+        match renamed {
             Ok(()) => return Ok(Done::Renamed),
             Err(e) if is_cross_device(&e) => {}
+            Err(e) if !r.replace && platform::is_already_exists(&e) => return Err(Stop::Collision),
             Err(e) => return Err(e.into()),
         }
     }
 
-    let part = crate::naming::partial_path(r.dst);
+    let src_meta = fs::metadata(r.src)?;
+    let part = crate::naming::partial_path(r.src, r.dst);
     let verified = match write_and_check(ctx, r, &src_meta, &part) {
         Ok(v) => v,
         Err(e) => {
@@ -89,9 +101,19 @@ pub fn copy_file(ctx: &dyn Ctx, r: &Req) -> Result<Done, Stop> {
         }
     };
 
-    platform::make_writable(r.dst);
-    if let Err(e) = fs::rename(&part, r.dst) {
+    if r.replace {
+        platform::make_writable(r.dst);
+    }
+    let placed = if r.replace {
+        fs::rename(&part, r.dst)
+    } else {
+        platform::rename_no_replace(&part, r.dst)
+    };
+    if let Err(e) = placed {
         let _ = fs::remove_file(&part);
+        if !r.replace && platform::is_already_exists(&e) {
+            return Err(Stop::Collision);
+        }
         return Err(e.into());
     }
     finish_attributes(r, &src_meta);
@@ -207,6 +229,7 @@ mod tests {
     /// Damages the partial file right before it is read back, the way a bad
     /// disk would.
     struct Corrupting<'a> {
+        src: &'a Path,
         dst: &'a Path,
         seen_verify: Cell<bool>,
     }
@@ -220,7 +243,7 @@ mod tests {
         fn stage(&self, _: usize, stage: Stage) {
             if stage == Stage::Verifying {
                 self.seen_verify.set(true);
-                let part = crate::naming::partial_path(self.dst);
+                let part = crate::naming::partial_path(self.src, self.dst);
                 let mut data = fs::read(&part).unwrap();
                 data[10] ^= 0xff;
                 fs::write(&part, data).unwrap();
@@ -235,6 +258,7 @@ mod tests {
         fs::write(&src, vec![7u8; 100_000]).unwrap();
         let dst = t.path().join("b.bin");
         let ctx = Corrupting {
+            src: &src,
             dst: &dst,
             seen_verify: Cell::new(false),
         };
@@ -246,11 +270,12 @@ mod tests {
             keep_meta: true,
             moving: false,
             same_volume: true,
+            replace: false,
         };
         let r = copy_file(&ctx, &req);
         assert!(ctx.seen_verify.get());
         assert!(matches!(r, Err(Stop::Fail(FailKind::VerifyMismatch))));
         assert!(!dst.exists(), "a bad copy never gets the real name");
-        assert!(!crate::naming::partial_path(&dst).exists());
+        assert!(!crate::naming::partial_path(&src, &dst).exists());
     }
 }
