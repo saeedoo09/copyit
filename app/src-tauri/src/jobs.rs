@@ -158,7 +158,7 @@ struct Drives {
 
 impl Drives {
     fn acquire(&self, keys: &[String], cancelled: &dyn Fn() -> bool) -> bool {
-        let mut busy = self.busy.lock().unwrap();
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if cancelled() {
                 return false;
@@ -170,7 +170,7 @@ impl Drives {
             busy = self
                 .cv
                 .wait_timeout(busy, Duration::from_millis(300))
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
     }
@@ -247,7 +247,7 @@ impl Jobs {
     pub fn get(&self, id: u64) -> Option<Arc<Entry>> {
         self.map
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|e| e.id == id)
             .cloned()
@@ -286,19 +286,27 @@ impl Jobs {
             cancel: AtomicBool::new(false),
             qseq: AtomicU64::new(0),
         });
-        self.map.lock().unwrap().push(e.clone());
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(e.clone());
         e
     }
 
     /// Explorer starts copyIT once per selected file for "Copy to…"; the
     /// files that arrive within a moment join the window already open.
-    pub fn join_recent_confirm(&self, mode: Mode, sources: &[PathBuf]) -> Option<Arc<Entry>> {
-        let map = self.map.lock().unwrap();
-        let e = map
-            .iter()
-            .rev()
-            .find(|e| e.created.elapsed() < Duration::from_millis(1500))?;
-        let mut st = e.state.lock().unwrap();
+    pub fn join_recent_confirm(
+        &self,
+        app: &AppHandle,
+        mode: Mode,
+        sources: &[PathBuf],
+    ) -> Option<Arc<Entry>> {
+        let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let e = map.iter().rev().find(|e| {
+            e.created.elapsed() < Duration::from_millis(1500)
+                && app.get_webview_window(&e.label()).is_some()
+        })?;
+        let mut st = e.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.stage != Stage::Confirm || st.mode != mode {
             return None;
         }
@@ -312,12 +320,15 @@ impl Jobs {
     }
 
     pub fn remove(&self, id: u64) {
-        self.map.lock().unwrap().retain(|e| e.id != id);
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|e| e.id != id);
     }
 }
 
 pub fn poll(e: &Entry) -> Poll {
-    let st = e.state.lock().unwrap();
+    let st = e.state.lock().unwrap_or_else(|e| e.into_inner());
     Poll {
         id: e.id,
         stage: st.stage,
@@ -341,15 +352,26 @@ pub fn poll(e: &Entry) -> Poll {
 }
 
 pub fn job_of(e: &Entry) -> Option<Arc<Job>> {
-    e.state.lock().unwrap().job.clone()
+    e.state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .job
+        .clone()
 }
 
 pub fn set_when_done(e: &Entry, v: String) {
-    e.state.lock().unwrap().when_done = v;
+    e.state.lock().unwrap_or_else(|e| e.into_inner()).when_done = v;
+}
+
+/// Cancels a pending shutdown from the UI and stops its countdown.
+pub fn abort_shutdown(e: &Entry) {
+    let mut st = e.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.when_done = "nothing".into();
+    st.shutdown_at = None;
 }
 
 pub fn set_verify(e: &Entry, on: bool) {
-    let mut st = e.state.lock().unwrap();
+    let mut st = e.state.lock().unwrap_or_else(|e| e.into_inner());
     st.verify = on;
     if let Some(j) = &st.job {
         j.set_verify(on);
@@ -358,7 +380,7 @@ pub fn set_verify(e: &Entry, on: bool) {
 
 /// The UI's answer to the open question with number `seq`.
 pub fn answer(e: &Entry, seq: u64, value: Value) {
-    let mut st = e.state.lock().unwrap();
+    let mut st = e.state.lock().unwrap_or_else(|e| e.into_inner());
     if st.question.as_ref().map(|q| q.0) == Some(seq) {
         st.answer = Some(value);
         e.cv.notify_all();
@@ -367,7 +389,7 @@ pub fn answer(e: &Entry, seq: u64, value: Value) {
 
 pub fn cancel(e: &Entry) {
     e.cancel.store(true, Relaxed);
-    let mut st = e.state.lock().unwrap();
+    let mut st = e.state.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(j) = &st.job {
         j.cancel();
     }
@@ -545,14 +567,14 @@ impl Asker {
     fn ask(&self, q: Question) -> Value {
         let seq = self.entry.qseq.fetch_add(1, Relaxed) + 1;
         {
-            let mut st = self.entry.state.lock().unwrap();
+            let mut st = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
             st.answer = None;
             st.question = Some((seq, q));
         }
         self.alert(i18n::needs_decision(self.lang()), None);
-        let mut st = self.entry.state.lock().unwrap();
+        let mut st = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
         while st.answer.is_none() && !self.entry.cancel.load(Relaxed) {
-            st = self.entry.cv.wait(st).unwrap();
+            st = self.entry.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         st.question = None;
         st.answer.take().unwrap_or(Value::Null)
@@ -595,7 +617,7 @@ impl Delegate for Asker {
             }
             Outcome::Failed { .. } => {}
         }
-        let mut st = self.entry.state.lock().unwrap();
+        let mut st = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Outcome::Failed { reason } = outcome {
             st.failed.push(FailedFile {
                 src: src.to_string_lossy().into(),
@@ -630,7 +652,7 @@ impl Delegate for Asker {
 
     fn space(&self, need: u64, free: u64) -> SpaceAnswer {
         let drive = {
-            let st = self.entry.state.lock().unwrap();
+            let st = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
             st.dest
                 .as_ref()
                 .and_then(|d| copyit_core::platform::volume_key(d))
@@ -870,7 +892,7 @@ fn clean_entry_partials(entry: &Entry, items: &[Item]) {
 }
 
 fn empty_summary(entry: &Entry, spec: &JobSpec) -> history::Entry {
-    let st = entry.state.lock().unwrap();
+    let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
     history::Entry {
         id: entry.id,
         started: now_secs(),
@@ -942,7 +964,7 @@ fn finish(
 
     let settings = state.settings();
     let (when_done, start_error) = {
-        let mut st = entry.state.lock().unwrap();
+        let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         st.failed = failed.clone();
         st.summary = Some(h);
         st.stage = Stage::Done;
@@ -967,8 +989,16 @@ fn finish(
     asker_like.alert(&title, &body);
 
     if shutdown_after(&when_done, s.cancelled, start_error, failed.len()) {
-        platform::shutdown(true);
-        entry.state.lock().unwrap().shutdown_at = Some(now_secs() + 60);
+        match platform::shutdown(true) {
+            Ok(()) => {
+                entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .shutdown_at = Some(now_secs() + 60);
+            }
+            Err(e) => eprintln!("{e}"),
+        }
     }
 }
 
@@ -1006,7 +1036,7 @@ impl AlertOnly {
 
 /// The failed files of a finished job, as a new job's items (Retry).
 pub fn retry_items(e: &Entry, only: Option<&str>) -> Vec<Item> {
-    let st = e.state.lock().unwrap();
+    let st = e.state.lock().unwrap_or_else(|e| e.into_inner());
     st.failed
         .iter()
         .filter(|f| only.is_none_or(|o| o == f.src))
@@ -1081,7 +1111,7 @@ mod tests {
         let jobs = Jobs::default();
         let e = new_entry(&jobs, Stage::Confirm);
         {
-            let mut st = e.state.lock().unwrap();
+            let mut st = e.state.lock().unwrap_or_else(|e| e.into_inner());
             st.begin(LaunchFrom::Start).unwrap();
             assert_eq!(st.stage, Stage::Waiting);
             assert!(st.active);
@@ -1091,11 +1121,16 @@ mod tests {
         }
 
         let cut = new_entry(&jobs, Stage::Cut);
-        assert!(cut.state.lock().unwrap().begin(LaunchFrom::Start).is_ok());
+        assert!(cut
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin(LaunchFrom::Start)
+            .is_ok());
 
         let fresh = new_entry(&jobs, Stage::Waiting);
         {
-            let mut st = fresh.state.lock().unwrap();
+            let mut st = fresh.state.lock().unwrap_or_else(|e| e.into_inner());
             st.begin(LaunchFrom::New).unwrap();
             assert!(st.begin(LaunchFrom::New).is_err());
         }
@@ -1104,14 +1139,19 @@ mod tests {
         assert!(waiting
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .begin(LaunchFrom::Start)
             .is_err());
 
         let done = new_entry(&jobs, Stage::Done);
-        assert!(done.state.lock().unwrap().begin(LaunchFrom::Retry).is_err());
+        assert!(done
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin(LaunchFrom::Retry)
+            .is_err());
         {
-            let mut st = done.state.lock().unwrap();
+            let mut st = done.state.lock().unwrap_or_else(|e| e.into_inner());
             st.failed.push(FailedFile {
                 src: "/src/a".into(),
                 dst: "/dst/a".into(),
@@ -1129,7 +1169,11 @@ mod tests {
         let waiting = new_entry(&jobs, Stage::Waiting);
         assert!(!jobs.begin_update());
         assert!(!jobs.update_pending());
-        waiting.state.lock().unwrap().stage = Stage::Done;
+        waiting
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stage = Stage::Done;
         assert!(jobs.begin_update());
         assert!(jobs.update_pending());
         jobs.release_update();
@@ -1137,15 +1181,23 @@ mod tests {
 
         let running = new_entry(&jobs, Stage::Running);
         assert!(!jobs.begin_update());
-        running.state.lock().unwrap().stage = Stage::Done;
+        running
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stage = Stage::Done;
 
         let confirm = new_entry(&jobs, Stage::Confirm);
         assert!(!jobs.begin_update());
-        confirm.state.lock().unwrap().stage = Stage::Error;
+        confirm
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stage = Stage::Error;
 
         let cut = new_entry(&jobs, Stage::Cut);
         assert!(!jobs.begin_update());
-        cut.state.lock().unwrap().stage = Stage::Done;
+        cut.state.lock().unwrap_or_else(|e| e.into_inner()).stage = Stage::Done;
 
         assert!(jobs.begin_update());
         jobs.release_update();
@@ -1161,7 +1213,7 @@ mod tests {
             .expect_err("launch must be refused while an update is pending");
         assert!(err.contains("update"));
         {
-            let st = entry.state.lock().unwrap();
+            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(st.stage, Stage::Confirm);
             assert!(!st.active);
         }
@@ -1169,7 +1221,7 @@ mod tests {
         jobs.release_update();
         jobs.begin_launch(&entry, LaunchFrom::Start).unwrap();
         {
-            let st = entry.state.lock().unwrap();
+            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(st.stage, Stage::Waiting);
             assert!(st.active);
         }
@@ -1264,7 +1316,7 @@ mod tests {
         let keys = vec!["C:".to_string()];
         assert!(jobs.drives.acquire(&keys, &|| false));
         {
-            let mut st = entry.state.lock().unwrap();
+            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             st.stage = Stage::Running;
             st.active = true;
         }
@@ -1295,11 +1347,16 @@ mod tests {
             panic!("worker exploded");
         }));
         assert!(caught.is_err());
-        assert!(jobs.drives.busy.lock().unwrap().is_empty());
+        assert!(jobs
+            .drives
+            .busy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
         assert_eq!(jobs.running.load(Relaxed), 1);
         assert!(!dir.path().join("jobs/9.json").exists());
         assert!(!dir.path().join("jobs/9.done").exists());
-        let st = entry.state.lock().unwrap();
+        let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(st.stage, Stage::Error);
         assert!(!st.active);
     }

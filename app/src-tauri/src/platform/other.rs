@@ -17,7 +17,9 @@ pub fn accent() -> Option<(String, String)> {
 }
 pub fn keep_awake(_on: bool) {}
 pub fn play_sound(_ok: bool) {}
-pub fn shutdown(_start: bool) {}
+pub fn shutdown(_start: bool) -> Result<(), String> {
+    Ok(())
+}
 pub fn set_run_once(_on: bool) {}
 pub fn is_win11() -> bool {
     false

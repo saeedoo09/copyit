@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::window::{Effect, EffectsBuilder};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 pub struct App {
@@ -44,11 +44,17 @@ fn app_state(app: &AppHandle) -> tauri::State<'_, App> {
 const WIDTH: f64 = 620.0;
 
 /// Opens a page in its own window, or brings it forward if it is open.
-fn open(app: &AppHandle, label: &str, query: &str, size: (f64, f64), resizable_width: bool) {
+fn open(
+    app: &AppHandle,
+    label: &str,
+    query: &str,
+    size: (f64, f64),
+    resizable_width: bool,
+) -> Res<WebviewWindow> {
     if let Some(w) = app.get_webview_window(label) {
         let _ = w.unminimize();
         let _ = w.set_focus();
-        return;
+        return Ok(w);
     }
     let settings = app_state(app).settings();
     let url = WebviewUrl::App(format!("index.html?{query}").into());
@@ -66,10 +72,17 @@ fn open(app: &AppHandle, label: &str, query: &str, size: (f64, f64), resizable_w
     if settings.transparent {
         b = b.effects(effects());
     }
-    if let Ok(w) = b.build() {
-        let _ = w.show();
-        let _ = w.set_focus();
-    }
+    let w = match b.build() {
+        Ok(w) => w,
+        Err(e) => {
+            let msg = format!("could not open the {label} window: {e}");
+            eprintln!("{msg}");
+            return Err(msg);
+        }
+    };
+    let _ = w.show();
+    let _ = w.set_focus();
+    Ok(w)
 }
 
 fn effects() -> tauri::utils::config::WindowEffectsConfig {
@@ -81,26 +94,27 @@ fn effects() -> tauri::utils::config::WindowEffectsConfig {
     EffectsBuilder::new().effect(effect).build()
 }
 
-fn open_home(app: &AppHandle) {
-    open(app, "home", "view=home", (WIDTH, 560.0), false);
+fn open_home(app: &AppHandle) -> Res<()> {
+    open(app, "home", "view=home", (WIDTH, 560.0), false).map(|_| ())
 }
 
-fn open_settings(app: &AppHandle) {
-    open(app, "settings", "view=settings", (860.0, 620.0), true);
+fn open_settings(app: &AppHandle) -> Res<()> {
+    open(app, "settings", "view=settings", (860.0, 620.0), true).map(|_| ())
 }
 
-fn open_history(app: &AppHandle) {
-    open(app, "history", "view=history", (WIDTH, 600.0), false);
+fn open_history(app: &AppHandle) -> Res<()> {
+    open(app, "history", "view=history", (WIDTH, 600.0), false).map(|_| ())
 }
 
-fn open_job(app: &AppHandle, entry: &jobs::Entry) {
+fn open_job(app: &AppHandle, entry: &jobs::Entry) -> Res<()> {
     open(
         app,
         &entry.label(),
         &format!("view=job&id={}", entry.id),
         (WIDTH, 640.0),
         false,
-    );
+    )
+    .map(|_| ())
 }
 
 /// Without a window, the app would keep running unseen.
@@ -222,12 +236,13 @@ copyit move <files or folders…> --to <folder>\n\
 copyit paste [--move] <folder>\n\
 copyit copy-to <files…>   (pick the destination in a window)";
 
-fn handle(app: &AppHandle, args: Vec<String>, cwd: PathBuf) {
+fn handle(app: &AppHandle, args: Vec<String>, cwd: PathBuf) -> Res<()> {
     let cli = match parse(&args, &cwd) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
-            return message(app, &e);
+            message(app, &e);
+            return Ok(());
         }
     };
     let state = app_state(app);
@@ -239,6 +254,7 @@ fn handle(app: &AppHandle, args: Vec<String>, cwd: PathBuf) {
             if jobs::interrupted(&state.data_dir).is_empty() {
                 exit_if_idle(app);
             }
+            Ok(())
         }
         Cli::Run {
             mode,
@@ -246,20 +262,26 @@ fn handle(app: &AppHandle, args: Vec<String>, cwd: PathBuf) {
             dest,
         } => start(app, mode, sources, dest),
         Cli::To { mode, sources } => {
-            let entry = state
-                .jobs
-                .join_recent_confirm(mode, &sources)
-                .unwrap_or_else(|| {
-                    state
-                        .jobs
-                        .create(Stage::Confirm, mode, sources, None, &state.settings())
-                });
-            open_job(app, &entry);
+            let joined = state.jobs.join_recent_confirm(app, mode, &sources);
+            let created = joined.is_none();
+            let entry = joined.unwrap_or_else(|| {
+                state
+                    .jobs
+                    .create(Stage::Confirm, mode, sources, None, &state.settings())
+            });
+            if let Err(e) = open_job(app, &entry) {
+                if created {
+                    state.jobs.remove(entry.id);
+                }
+                return Err(e);
+            }
+            Ok(())
         }
         Cli::Paste { dest, force_move } => {
             let lang = Lang::resolve(&state.settings().lang);
             let Some((sources, cut)) = platform::clipboard_files() else {
-                return message(app, i18n::nothing_copied(lang));
+                message(app, i18n::nothing_copied(lang));
+                return Ok(());
             };
             if force_move {
                 return start(app, Mode::Move, sources, dest);
@@ -275,36 +297,51 @@ fn handle(app: &AppHandle, args: Vec<String>, cwd: PathBuf) {
                         Some(dest),
                         &state.settings(),
                     );
-                    open_job(app, &entry);
+                    if let Err(e) = open_job(app, &entry) {
+                        state.jobs.remove(entry.id);
+                        return Err(e);
+                    }
+                    Ok(())
                 }
             }
         }
     }
 }
 
-fn start(app: &AppHandle, mode: Mode, sources: Vec<PathBuf>, dest: PathBuf) {
-    let state = app_state(app);
-    if let Err(e) = state.jobs.ensure_launchable() {
+fn handle_cli(app: &AppHandle, args: Vec<String>, cwd: PathBuf) {
+    if let Err(e) = handle(app, args, cwd) {
+        eprintln!("{e}");
         message(app, &e);
-        return;
     }
+}
+
+fn start(app: &AppHandle, mode: Mode, sources: Vec<PathBuf>, dest: PathBuf) -> Res<()> {
+    let state = app_state(app);
+    state.jobs.ensure_launchable()?;
     remember(app, &dest);
     let spec = jobs::spec_for(app, &sources, &dest, mode);
     let entry = state
         .jobs
         .create(Stage::Waiting, mode, sources, Some(dest), &state.settings());
-    open_job(app, &entry);
+    if let Err(e) = open_job(app, &entry) {
+        state.jobs.remove(entry.id);
+        return Err(e);
+    }
     if let Err(e) = jobs::launch(app, entry.clone(), spec, None, jobs::LaunchFrom::New) {
         state.jobs.remove(entry.id);
-        eprintln!("{e}");
+        return Err(e);
     }
+    Ok(())
 }
 
 fn remember(app: &AppHandle, dest: &Path) {
     let state = app_state(app);
-    let mut s = state.settings.lock().unwrap();
-    s.remember_place(dest);
-    let _ = s.save(&state.data_dir);
+    let updated = {
+        let mut s = state.settings.lock().unwrap();
+        s.remember_place(dest);
+        s.clone()
+    };
+    let _ = updated.save(&state.data_dir);
 }
 
 // ----------------------------------------------------------------- commands
@@ -334,55 +371,65 @@ struct Interrupted {
 }
 
 #[tauri::command]
-fn boot(app: AppHandle) -> Boot {
-    let state = app_state(&app);
-    let interrupted = jobs::interrupted(&state.data_dir)
-        .into_iter()
-        .map(|(s, done)| Interrupted {
-            id: s.id,
-            started: s.started,
-            dest: s.dest,
-            mode: s.spec.mode,
-            files_total: s.files_total,
-            files_done: done,
-            bytes_total: s.bytes_total,
-        })
-        .collect();
-    Boot {
-        settings: state.settings(),
-        version: app.package_info().version.to_string(),
-        win11: platform::is_win11(),
-        portable: state.portable,
-        platform: std::env::consts::OS,
-        accent: platform::accent(),
-        interrupted,
-    }
-}
-
-#[tauri::command]
-fn settings_set(app: AppHandle, settings: Settings) -> Res<()> {
-    let state = app_state(&app);
-    let old = state.settings();
-    settings.save(&state.data_dir).map_err(|e| e.to_string())?;
-    *state.settings.lock().unwrap() = settings.clone();
-    let lang = Lang::resolve(&settings.lang);
-    if !state.portable && (old.context_menu != settings.context_menu || old.lang != settings.lang) {
-        platform::set_context_menu(settings.context_menu, lang).map_err(|e| e.to_string())?;
-    }
-    if old.lang != settings.lang {
-        platform::set_jump_list(lang);
-    }
-    if old.transparent != settings.transparent {
-        for w in app.webview_windows().values() {
-            let _ = w.set_effects(settings.transparent.then(effects));
+async fn boot(app: AppHandle) -> Res<Boot> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_state(&app);
+        let interrupted = jobs::interrupted(&state.data_dir)
+            .into_iter()
+            .map(|(s, done)| Interrupted {
+                id: s.id,
+                started: s.started,
+                dest: s.dest,
+                mode: s.spec.mode,
+                files_total: s.files_total,
+                files_done: done,
+                bytes_total: s.bytes_total,
+            })
+            .collect();
+        Boot {
+            settings: state.settings(),
+            version: app.package_info().version.to_string(),
+            win11: platform::is_win11(),
+            portable: state.portable,
+            platform: std::env::consts::OS,
+            accent: platform::accent(),
+            interrupted,
         }
-    }
-    let _ = app.emit("settings", &settings);
-    Ok(())
+    })
+    .await
+    .map_err(|e| format!("could not load the app state: {e}"))
 }
 
 #[tauri::command]
-fn open_page(app: AppHandle, page: String) {
+async fn settings_set(app: AppHandle, settings: Settings) -> Res<()> {
+    tauri::async_runtime::spawn_blocking(move || -> Res<()> {
+        let state = app_state(&app);
+        let old = state.settings();
+        settings.save(&state.data_dir).map_err(|e| e.to_string())?;
+        *state.settings.lock().unwrap() = settings.clone();
+        let lang = Lang::resolve(&settings.lang);
+        if !state.portable
+            && (old.context_menu != settings.context_menu || old.lang != settings.lang)
+        {
+            platform::set_context_menu(settings.context_menu, lang).map_err(|e| e.to_string())?;
+        }
+        if old.lang != settings.lang {
+            platform::set_jump_list(lang);
+        }
+        if old.transparent != settings.transparent {
+            for w in app.webview_windows().values() {
+                let _ = w.set_effects(settings.transparent.then(effects));
+            }
+        }
+        let _ = app.emit("settings", &settings);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("could not save the settings: {e}"))?
+}
+
+#[tauri::command]
+async fn open_page(app: AppHandle, page: String) -> Res<()> {
     match page.as_str() {
         "settings" => open_settings(&app),
         "history" => open_history(&app),
@@ -438,13 +485,13 @@ async fn stat_paths(paths: Vec<String>) -> Stat {
 
 /// Starts a job from the home screen: a new job window opens.
 #[tauri::command]
-fn job_new(app: AppHandle, sources: Vec<String>, dest: String, mode: Mode) {
+async fn job_new(app: AppHandle, sources: Vec<String>, dest: String, mode: Mode) -> Res<()> {
     start(
         &app,
         mode,
         sources.into_iter().map(PathBuf::from).collect(),
         PathBuf::from(dest),
-    );
+    )
 }
 
 /// Starts the job of a window in the confirm or cut stage.
@@ -454,13 +501,16 @@ fn job_start(app: AppHandle, id: u64, dest: String, mode: Mode, dont_ask: bool) 
     state.jobs.ensure_launchable()?;
     let entry = state.jobs.get(id).ok_or("no such job")?;
     if dont_ask {
-        let mut s = state.settings.lock().unwrap();
-        s.after_cut = if mode == Mode::Move {
-            "move".into()
-        } else {
-            "copy".into()
+        let updated = {
+            let mut s = state.settings.lock().unwrap();
+            s.after_cut = if mode == Mode::Move {
+                "move".into()
+            } else {
+                "copy".into()
+            };
+            s.clone()
         };
-        let _ = s.save(&state.data_dir);
+        let _ = updated.save(&state.data_dir);
     }
     let dest = PathBuf::from(dest);
     remember(&app, &dest);
@@ -539,11 +589,15 @@ fn job_forget(app: AppHandle, id: u64) {
 }
 
 #[tauri::command]
-fn shutdown_abort(app: AppHandle, id: u64) {
-    platform::shutdown(false);
+fn shutdown_abort(app: AppHandle, id: u64) -> Res<()> {
+    let result = platform::shutdown(false);
     if let Some(e) = app_state(&app).jobs.get(id) {
-        jobs::set_when_done(&e, "nothing".into());
+        jobs::abort_shutdown(&e);
     }
+    result.map_err(|e| {
+        eprintln!("{e}");
+        e
+    })
 }
 
 #[tauri::command]
@@ -588,7 +642,7 @@ fn history_clear(app: AppHandle) {
 }
 
 #[tauri::command]
-fn history_repeat(app: AppHandle, id: u64) -> Res<()> {
+async fn history_repeat(app: AppHandle, id: u64) -> Res<()> {
     let state = app_state(&app);
     state.jobs.ensure_launchable()?;
     let h = state.history.get(id).ok_or("not in history")?;
@@ -608,7 +662,10 @@ fn history_repeat(app: AppHandle, id: u64) -> Res<()> {
         Some(PathBuf::from(&h.dest)),
         &s,
     );
-    open_job(&app, &entry);
+    if let Err(e) = open_job(&app, &entry) {
+        state.jobs.remove(entry.id);
+        return Err(e);
+    }
     if let Err(e) = jobs::launch(&app, entry.clone(), spec, None, jobs::LaunchFrom::New) {
         state.jobs.remove(entry.id);
         return Err(e);
@@ -617,14 +674,20 @@ fn history_repeat(app: AppHandle, id: u64) -> Res<()> {
 }
 
 #[tauri::command]
-fn resume_start(app: AppHandle, id: u64) -> Res<()> {
+async fn resume_start(app: AppHandle, id: u64) -> Res<()> {
     let state = app_state(&app);
     state.jobs.ensure_launchable()?;
-    let (saved, _) = jobs::interrupted(&state.data_dir)
-        .into_iter()
-        .find(|(s, _)| s.id == id)
-        .ok_or("already resumed")?;
-    jobs::discard(&state.data_dir, id);
+    let data_dir = state.data_dir.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let (saved, _) = jobs::interrupted(&data_dir)
+            .into_iter()
+            .find(|(s, _)| s.id == id)?;
+        jobs::discard(&data_dir, id);
+        Some(saved)
+    })
+    .await
+    .map_err(|e| format!("could not read the interrupted job: {e}"))?
+    .ok_or("already resumed")?;
     let entry = state.jobs.create(
         Stage::Waiting,
         saved.spec.mode,
@@ -632,7 +695,10 @@ fn resume_start(app: AppHandle, id: u64) -> Res<()> {
         Some(PathBuf::from(&saved.dest)),
         &state.settings(),
     );
-    open_job(&app, &entry);
+    if let Err(e) = open_job(&app, &entry) {
+        state.jobs.remove(entry.id);
+        return Err(e);
+    }
     if let Err(e) = jobs::launch(
         &app,
         entry.clone(),
@@ -684,7 +750,10 @@ pub fn run() {
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            handle(app, args, PathBuf::from(cwd));
+            let app = app.clone();
+            std::thread::spawn(move || {
+                handle_cli(&app, args, PathBuf::from(cwd));
+            });
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -719,7 +788,10 @@ pub fn run() {
             let interrupted = !jobs::interrupted(&app_state(&handle).data_dir).is_empty();
             if interrupted {
                 // The home screen shows the resume prompt.
-                open_home(&handle);
+                if let Err(e) = open_home(&handle) {
+                    eprintln!("{e}");
+                    message(&handle, &e);
+                }
                 if args.get(1).map(String::as_str) != Some("--resume") && args.len() > 1 {
                     handle_cli(&handle, args, cwd);
                 }
@@ -754,10 +826,6 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("copyIT failed to start");
-}
-
-fn handle_cli(app: &AppHandle, args: Vec<String>, cwd: PathBuf) {
-    handle(app, args, cwd);
 }
 
 #[cfg(test)]

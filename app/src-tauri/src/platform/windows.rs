@@ -157,12 +157,14 @@ pub fn play_sound(ok: bool) {
 }
 
 /// Starts a shutdown in 60 seconds, or cancels a pending one.
-pub fn shutdown(start: bool) {
+pub fn shutdown(start: bool) -> Result<(), String> {
     let args: &[&str] = if start { &["/s", "/t", "60"] } else { &["/a"] };
-    let _ = Command::new("shutdown")
+    Command::new("shutdown")
         .args(args)
         .creation_flags(NO_WINDOW)
-        .spawn();
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not run shutdown {}: {e}", args.join(" ")))
 }
 
 const RUN_ONCE: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
@@ -203,7 +205,16 @@ pub fn set_jump_list(lang: Lang) {
     ];
     // COM needs its own thread here: Tauri's main thread already chose how
     // it uses COM, and this must not disturb it.
-    let _ = std::thread::spawn(move || unsafe { jump_list(&tasks) }).join();
+    let spawned = std::thread::Builder::new()
+        .name("jump-list".into())
+        .spawn(move || {
+            if let Err(e) = unsafe { jump_list(&tasks) } {
+                eprintln!("could not set the taskbar jump list: {e}");
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("could not start the jump-list thread: {e}");
+    }
 }
 
 unsafe fn jump_list(tasks: &[(&str, &str)]) -> windows::core::Result<()> {
@@ -216,27 +227,30 @@ unsafe fn jump_list(tasks: &[(&str, &str)]) -> windows::core::Result<()> {
     use windows::Win32::UI::Shell::*;
 
     CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-    let exe = HSTRING::from(exe());
-    let list: ICustomDestinationList =
-        CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)?;
-    let mut slots = 0u32;
-    let _removed: IObjectArray = list.BeginList(&mut slots)?;
-    let items: IObjectCollection =
-        CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)?;
-    for (title, arg) in tasks {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-        link.SetPath(&exe)?;
-        link.SetArguments(&HSTRING::from(*arg))?;
-        link.SetIconLocation(&exe, 0)?;
-        let store: IPropertyStore = link.cast()?;
-        let value = PROPVARIANT::from(*title);
-        store.SetValue(&PKEY_Title, &value)?;
-        store.Commit()?;
-        items.AddObject(&link)?;
-    }
-    let array: IObjectArray = items.cast()?;
-    list.AddUserTasks(&array)?;
-    list.CommitList()?;
+    let result = (|| -> windows::core::Result<()> {
+        let exe = HSTRING::from(exe());
+        let list: ICustomDestinationList =
+            CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)?;
+        let mut slots = 0u32;
+        let _removed: IObjectArray = list.BeginList(&mut slots)?;
+        let items: IObjectCollection =
+            CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)?;
+        for (title, arg) in tasks {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(&exe)?;
+            link.SetArguments(&HSTRING::from(*arg))?;
+            link.SetIconLocation(&exe, 0)?;
+            let store: IPropertyStore = link.cast()?;
+            let value = PROPVARIANT::from(*title);
+            store.SetValue(&PKEY_Title, &value)?;
+            store.Commit()?;
+            items.AddObject(&link)?;
+        }
+        let array: IObjectArray = items.cast()?;
+        list.AddUserTasks(&array)?;
+        list.CommitList()?;
+        Ok(())
+    })();
     CoUninitialize();
-    Ok(())
+    result
 }

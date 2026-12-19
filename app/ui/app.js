@@ -311,33 +311,48 @@ async function homeStart() {
 
 const J = {
   p: null, key: "", filter: "all", hist: [], lastSample: 0, stopAsk: false, closeAfter: false,
-  qseq: null, prevStage: null, closing: false, reportCopied: false,
+  qseq: null, prevStage: null, closing: false, reportCopied: false, polling: false, pollFails: 0,
 };
 
 const RUNNING = new Set(["waiting", "running"]);
 
 async function jobTick() {
-  let p;
-  try { p = await invoke("job_poll", { id: ID }); } catch { return closeNow(); }
-  const first = !J.p;
-  J.p = p;
-  if (p.stage === "confirm" || p.stage === "cut") {
-    if (first) { C.mode = p.mode; C.dest = p.dest || ""; }
-    if (p.sources.join("\n") !== C.sources.join("\n")) { C.sources = p.sources; countSources(); }
+  if (J.polling || J.closing) return;
+  J.polling = true;
+  try {
+    let p;
+    try {
+      p = await invoke("job_poll", { id: ID });
+    } catch (e) {
+      J.pollFails++;
+      const msg = String(e?.message ?? e);
+      if (msg.includes("no such job") || J.pollFails >= 8) return closeNow();
+      return;
+    }
+    if (J.closing) return;
+    J.pollFails = 0;
+    const first = !J.p;
+    J.p = p;
+    if (p.stage === "confirm" || p.stage === "cut") {
+      if (first) { C.mode = p.mode; C.dest = p.dest || ""; }
+      if (p.sources.join("\n") !== C.sources.join("\n")) { C.sources = p.sources; countSources(); }
+    }
+    if (p.stage === "running" && p.snapshot && p.snapshot.phase !== "scanning" && (Date.now() - J.lastSample >= 1000)) {
+      J.lastSample = Date.now();
+      J.hist.push(p.snapshot && !p.snapshot.paused && !p.question ? p.snapshot.speed : 0);
+      if (J.hist.length > 60) J.hist.shift();
+    }
+    if (J.prevStage !== "done" && p.stage === "done") {
+      if (J.closeAfter || (p.whenDone === "close" && p.summary?.status === "finished")) return closeNow();
+    }
+    if (p.stage === "error" && J.closeAfter) return closeNow();
+    J.prevStage = p.stage;
+    const key = [p.stage, p.question?.[0] ?? "", J.filter, J.stopAsk, p.summary?.finished ?? "", !!p.shutdownAt, p.failed.length, S.lang, p.sources.length, J.reportCopied].join("|");
+    if (key !== J.key) { J.key = key; jobRender(); } else jobUpdate();
+    taskbar(p);
+  } finally {
+    J.polling = false;
   }
-  if (p.stage === "running" && p.snapshot && p.snapshot.phase !== "scanning" && (Date.now() - J.lastSample >= 1000)) {
-    J.lastSample = Date.now();
-    J.hist.push(p.snapshot && !p.snapshot.paused && !p.question ? p.snapshot.speed : 0);
-    if (J.hist.length > 60) J.hist.shift();
-  }
-  if (J.prevStage && J.prevStage !== "done" && p.stage === "done") {
-    if (J.closeAfter || (p.whenDone === "close" && p.summary?.status === "finished")) return closeNow();
-  }
-  if (p.stage === "error" && J.closeAfter) return closeNow();
-  J.prevStage = p.stage;
-  const key = [p.stage, p.question?.[0] ?? "", J.filter, J.stopAsk, p.summary?.finished ?? "", !!p.shutdownAt, p.failed.length, S.lang, p.sources.length, J.reportCopied].join("|");
-  if (key !== J.key) { J.key = key; jobRender(); } else jobUpdate();
-  taskbar(p);
 }
 
 async function closeNow() {
@@ -739,7 +754,12 @@ function doneCountdown() {
     <div class="acts"><button class="b sm ac" data-act="noShutdown">${esc(t("cancel_shutdown"))}</button></div></div>`;
 }
 
-ACT.noShutdown = () => invoke("shutdown_abort", { id: ID });
+ACT.noShutdown = async () => {
+  try {
+    await invoke("shutdown_abort", { id: ID });
+    if (J.p) { J.p.shutdownAt = null; J.key = ""; jobRender(); }
+  } catch { /* the next poll shows the state */ }
+};
 ACT.retryAll = () => { J.hist = []; invoke("job_retry", { id: ID, src: null }); };
 ACT.retryOne = (el) => { J.hist = []; invoke("job_retry", { id: ID, src: el.dataset.src }); };
 ACT.report = async () => {
