@@ -19,8 +19,15 @@
 !macro NSIS_HOOK_POSTINSTALL
   ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --register'
   ${If} ${FileExists} "$INSTDIR\copyit-shell.msix"
-    nsExec::Exec 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Add-AppxPackage -Path \"$INSTDIR\copyit-shell.msix\" -ExternalLocation \"$INSTDIR\""'
+    ; Pass the paths through the environment so PowerShell never parses them
+    ; (a folder containing $ or a backtick must not become part of the script).
+    System::Call 'Kernel32::SetEnvironmentVariable(t "COPYIT_MSIX", t "$INSTDIR\copyit-shell.msix") i'
+    System::Call 'Kernel32::SetEnvironmentVariable(t "COPYIT_INSTDIR", t "$INSTDIR") i'
+    nsExec::Exec 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Add-AppxPackage -Path (Get-Item -LiteralPath Env:COPYIT_MSIX).Value -ExternalLocation (Get-Item -LiteralPath Env:COPYIT_INSTDIR).Value"'
     Pop $0
+    ${If} $0 != 0
+      DetailPrint "copyIT: could not register the Windows 11 context menu (PowerShell exit code $0)."
+    ${EndIf}
   ${EndIf}
   Delete /REBOOTOK "$INSTDIR\copyit_shell.dll.old"
 !macroend
@@ -29,6 +36,9 @@
   ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --unregister'
   nsExec::Exec 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-AppxPackage -Name copyIT.ShellMenu | Remove-AppxPackage"'
   Pop $0
+  ${If} $0 != 0
+    DetailPrint "copyIT: could not remove the Windows 11 context menu (PowerShell exit code $0)."
+  ${EndIf}
   ${If} ${FileExists} "$INSTDIR\copyit_shell.dll"
     Delete "$INSTDIR\copyit_shell.dll.old"
     Rename "$INSTDIR\copyit_shell.dll" "$INSTDIR\copyit_shell.dll.old"

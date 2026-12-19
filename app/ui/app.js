@@ -95,8 +95,8 @@ document.addEventListener("change", (e) => {
 });
 ACT.minimize = () => W.minimize();
 ACT.close = () => W.close();
-ACT.settings = () => invoke("open_page", { page: "settings" });
-ACT.history = () => invoke("open_page", { page: "history" });
+ACT.settings = () => invoke("open_page", { page: "settings" }).catch(() => {});
+ACT.history = () => invoke("open_page", { page: "history" }).catch(() => {});
 ACT.openDest = (el) => invoke("open_folder", { path: el.dataset.path });
 ACT.url = (el) => invoke("open_url", { url: el.dataset.url });
 document.addEventListener("keydown", (e) => {
@@ -127,11 +127,15 @@ async function countSources() {
   if (key === C.statKey) return;
   C.statKey = key;
   C.stat = null;
-  const st = await invoke("stat_paths", { paths: C.sources });
-  if (C.statKey === key) {
-    C.stat = st;
-    const el = $("#csum");
-    if (el) el.innerHTML = confirmSummary();
+  try {
+    const st = await invoke("stat_paths", { paths: C.sources });
+    if (C.statKey === key) {
+      C.stat = st;
+      const el = $("#csum");
+      if (el) el.innerHTML = confirmSummary();
+    }
+  } catch {
+    if (C.statKey === key) C.statKey = "";
   }
 }
 
@@ -234,7 +238,7 @@ function historyRow(h) {
     <span class="fs n">${esc(size(h.bytesDone))}</span><span class="st">${ic(st[1])}</span></button>`;
 }
 
-ACT.hopen = (el) => (VIEW === "home" ? invoke("open_page", { page: "history" }) : historyOpen(Number(el.dataset.id)));
+ACT.hopen = (el) => (VIEW === "home" ? invoke("open_page", { page: "history" }).catch(() => {}) : historyOpen(Number(el.dataset.id)));
 
 function useSources(paths) {
   if (!paths?.length) return;
@@ -257,9 +261,11 @@ ACT.hstart = async () => {
   RENDER();
 };
 ACT.rstart = async (el) => {
-  await invoke("resume_start", { id: Number(el.dataset.id) }).catch(() => {});
-  H.interrupted = H.interrupted.filter((i) => i.id !== Number(el.dataset.id));
-  RENDER();
+  try {
+    await invoke("resume_start", { id: Number(el.dataset.id) });
+    H.interrupted = H.interrupted.filter((i) => i.id !== Number(el.dataset.id));
+    RENDER();
+  } catch { /* keep the notice so it can be tried again */ }
 };
 ACT.rdiscard = async (el) => {
   await invoke("resume_discard", { id: Number(el.dataset.id) });
@@ -282,7 +288,21 @@ ACT.install = async (el) => {
 };
 
 async function checkUpdate() {
-  try { return await T.updater.check(); } catch { return undefined; }
+  try {
+    const u = await T.updater.check();
+    localStorage.setItem("lastUpdateCheck", String(Date.now()));
+    return u;
+  } catch { return undefined; }
+}
+
+function setDragOver(on) {
+  if (H.over === on) return;
+  H.over = on;
+  const drop = $("#drop");
+  if (!drop) return;
+  drop.classList.toggle("over", on);
+  const title = drop.querySelector("b");
+  if (title) title.textContent = t(on ? "drop_here" : "drop");
 }
 
 async function homeStart() {
@@ -292,16 +312,15 @@ async function homeStart() {
   homeRender();
   T.webview?.getCurrentWebview().onDragDropEvent((e) => {
     const type = e.payload.type;
-    if (type === "enter" || type === "over") { if (!H.over) { H.over = true; if (!C.sources.length) homeRender(); } }
-    else if (type === "leave") { H.over = false; if (!C.sources.length) homeRender(); }
-    else if (type === "drop") { H.over = false; useSources(e.payload.paths); }
+    if (type === "enter" || type === "over") setDragOver(true);
+    else if (type === "leave") setDragOver(false);
+    else if (type === "drop") { setDragOver(false); useSources(e.payload.paths); }
   });
   W.onFocusChanged?.(async ({ payload }) => {
     if (payload) { H.history = await invoke("history_list"); if (!C.sources.length) homeRender(); }
   });
   const last = Number(localStorage.getItem("lastUpdateCheck") || 0);
   if (S.autoUpdate && Date.now() - last > 86400000) {
-    localStorage.setItem("lastUpdateCheck", String(Date.now()));
     const u = await checkUpdate();
     if (u) { H.update = u; homeRender(); }
   }
@@ -395,8 +414,10 @@ function jobConfirm() {
 }
 RENDER = () => (VIEW === "job" ? jobRender() : VIEW === "home" ? homeRender() : null);
 ACT.jstart = async () => {
-  await invoke("job_start", { id: ID, dest: C.dest, mode: C.mode, dontAsk: false });
-  J.key = "";
+  try {
+    await invoke("job_start", { id: ID, dest: C.dest, mode: C.mode, dontAsk: false });
+    J.key = "";
+  } catch { /* stay on the confirm page */ }
 };
 
 function jobCut() {
@@ -419,8 +440,10 @@ function jobCut() {
 const p_dest = () => J.p?.dest || "";
 ACT.cutgo = async () => {
   const mode = $("input[name=cut]:checked").value;
-  await invoke("job_start", { id: ID, dest: p_dest(), mode, dontAsk: $("#dontask").checked });
-  J.key = "";
+  try {
+    await invoke("job_start", { id: ID, dest: p_dest(), mode, dontAsk: $("#dontask").checked });
+    J.key = "";
+  } catch { /* stay on the cut page */ }
 };
 
 function jobError() {
@@ -674,8 +697,10 @@ function spaceDialog(q) {
 
 async function answer(value) {
   const seq = J.qseq;
-  hideVeil();
-  await invoke("job_answer", { id: ID, seq, answer: value });
+  try {
+    await invoke("job_answer", { id: ID, seq, answer: value });
+    hideVeil();
+  } catch { /* keep the prompt visible for another try */ }
 }
 ACT.qanswer = (el) => answer(el.dataset.v);
 ACT.qcancel = () => answer(J.p.question?.[1].type === "conflict" ? { answer: "cancel" } : "cancel");
@@ -793,7 +818,8 @@ async function jobStart() {
 
 const HI = { list: [], open: null };
 
-function historyRender() {
+function historyRender(keepScroll = false) {
+  const top = main.scrollTop;
   setTitle(`copyIT · ${t("history")}`);
   main.className = "scroll";
   if (HI.open) {
@@ -813,7 +839,7 @@ function historyRender() {
       <span class="sp"></span><button class="b" data-act="close">${esc(t("close"))}</button>`;
   }
   foot.hidden = false;
-  main.scrollTop = 0;
+  main.scrollTop = keepScroll ? top : 0;
   fit();
 }
 
@@ -822,36 +848,75 @@ function historyOpen(id) {
   historyRender();
 }
 ACT.hback = () => { HI.open = null; historyRender(); };
-ACT.hrepeat = (el) => invoke("history_repeat", { id: Number(el.dataset.id) });
-ACT.hclear = async () => { await invoke("history_clear"); HI.list = []; historyRender(); };
+ACT.hrepeat = (el) => invoke("history_repeat", { id: Number(el.dataset.id) }).catch(() => {});
+ACT.hclear = async () => {
+  try {
+    await invoke("history_clear");
+    HI.list = [];
+    historyRender();
+  } catch { /* keep the list so it can be cleared again */ }
+};
 
 async function historyStart() {
   RENDER = historyRender;
   HI.list = await invoke("history_list");
   historyRender();
   W.onFocusChanged?.(async ({ payload }) => {
-    if (payload && !HI.open) { HI.list = await invoke("history_list"); historyRender(); }
+    if (payload && !HI.open) { HI.list = await invoke("history_list"); historyRender(true); }
   });
 }
 
 // --------------------------------------------------------------- settings
 
-const SET = { pane: "look", updateMsg: "", update: null };
+const SET = { pane: "look", updateMsg: "", update: null, err: "" };
 
-function settingsRender() {
+function settingsRender(keep = false) {
   setTitle(t("set_t"));
   foot.hidden = true;
   main.className = "set";
+  const pane = $(".pane", main);
+  const scroll = keep && pane ? pane.scrollTop : 0;
+  const active = keep && main.contains(document.activeElement) ? document.activeElement : null;
+  const focus = active ? { act: active.dataset.act, k: active.dataset.k, v: active.dataset.v } : null;
   const nav = [["look", "palette", "p_look"], ["gen", "sliders-horizontal", "p_gen"], ["cpy", "copy", "p_cpy"], ["win", "app-window", "p_win"], ["abt", "info", "p_abt"]];
   main.innerHTML = `<nav class="nav">${nav.map(([k, i, l]) => `<button data-act="pane" data-v="${k}" aria-pressed="${SET.pane === k}">${ic(i)}<span>${esc(t(l))}</span></button>`).join("")}</nav>
-    <div class="pane scroll">${PANES[SET.pane]()}</div>`;
+    <div class="pane scroll"><p class="msg err" role="alert" id="seterr"${SET.err ? "" : " hidden"}>${esc(SET.err)}</p>${PANES[SET.pane]()}</div>`;
+  const newPane = $(".pane", main);
+  if (newPane) newPane.scrollTop = scroll;
+  if (focus?.act) {
+    const el = [...main.querySelectorAll("[data-act]")].find((x) =>
+      x.dataset.act === focus.act && x.dataset.k === focus.k && x.dataset.v === focus.v);
+    if (el) el.focus({ preventScroll: true });
+  }
+}
+
+function syncSettingsDom() {
+  for (const el of main.querySelectorAll('[data-act="set"][data-k]')) {
+    el.setAttribute("aria-pressed", String(S[el.dataset.k] === el.dataset.v));
+  }
+  for (const el of main.querySelectorAll('input[data-act="setb"][data-k]')) {
+    el.checked = !!S[el.dataset.k];
+  }
+  for (const el of main.querySelectorAll('select[data-act="sets"][data-k]')) {
+    el.value = S[el.dataset.k];
+  }
+  const accw = main.querySelector('input[data-act="accw"]');
+  if (accw) accw.checked = S.accent === "windows";
+  const swatches = $("#swatches");
+  if (swatches) swatches.hidden = S.accent === "windows";
+}
+
+function setSettingsError(msg) {
+  SET.err = msg;
+  const el = $("#seterr");
+  if (el) { el.textContent = msg; el.hidden = !msg; }
 }
 
 const srow = (icon, title, sub, control, cls = "") =>
   `<div class="srow ${cls}">${ic(icon, "ic20")}<b>${title}</b><small>${sub}</small>${control}</div>`;
 const seg = (key, options) =>
   `<div class="seg" role="group">${options.map(([v, l]) => `<button data-act="set" data-k="${key}" data-v="${v}" aria-pressed="${S[key] === v}">${esc(l)}</button>`).join("")}</div>`;
-const sToggle = (key, extra = "") => toggle("setb", S[key], "", `data-k="${key}" aria-label="${key}" ${extra}`);
+const sToggle = (key, label, extra = "") => toggle("setb", S[key], "", `data-k="${key}" aria-label="${esc(label)}" ${extra}`);
 const sSelect = (key, options, label) => select("sets", S[key], options, label).replace('data-act="sets"', `data-act="sets" data-k="${key}"`);
 
 const PANES = {
@@ -862,29 +927,29 @@ const PANES = {
       `<button data-act="set" data-k="theme" data-v="${v}" aria-pressed="${S.theme === v}"><span class="mini ${c}"><i></i></span><span>${esc(l)}</span></button>`).join("")}</div>
     <h3>${esc(t("accent"))}</h3>
     ${srow("palette", esc(t("acc_w")), esc(t("acc_ws")), toggle("accw", S.accent === "windows", "", `aria-label="${esc(t("acc_w"))}"`))}
-    ${S.accent === "windows" ? "" : `<div class="sws">${Object.entries(ACCENTS).map(([k, [l, d]]) =>
-      `<button class="sw2" data-act="set" data-k="accent" data-v="${k}" aria-pressed="${S.accent === k}" aria-label="${k}"><span style="background:light-dark(${l},${d})"></span></button>`).join("")}</div>`}
+    <div class="sws" id="swatches"${S.accent === "windows" ? " hidden" : ""}>${Object.entries(ACCENTS).map(([k, [l, d]]) =>
+      `<button class="sw2" data-act="set" data-k="accent" data-v="${k}" aria-pressed="${S.accent === k}" aria-label="${k}"><span style="background:light-dark(${l},${d})"></span></button>`).join("")}</div>
     <div style="height:8px"></div>
-    ${srow("blend", esc(t("transparent")), esc(t("transparent_s")), sToggle("transparent"))}`,
+    ${srow("blend", esc(t("transparent")), esc(t("transparent_s")), sToggle("transparent", t("transparent")))}`,
   gen: () => `<h2>${esc(t("p_gen"))}</h2>
     ${srow("power", esc(t("g_when")), esc(t("g_whens")), sSelect("whenDone", [["nothing", t("wd_nothing")], ["close", t("wd_close")], ["shutdown", t("wd_off")]], t("g_when")))}
-    ${srow("volume-2", esc(t("g_snd")), esc(t("g_snds")), sToggle("sound"))}
-    ${srow("bell", esc(t("g_ntf")), esc(t("g_ntfs")), sToggle("notifications"))}
-    ${srow("layers", esc(t("g_q")), esc(t("g_qs")), sToggle("queuePerDrive"))}
+    ${srow("volume-2", esc(t("g_snd")), esc(t("g_snds")), sToggle("sound", t("g_snd")))}
+    ${srow("bell", esc(t("g_ntf")), esc(t("g_ntfs")), sToggle("notifications", t("g_ntf")))}
+    ${srow("layers", esc(t("g_q")), esc(t("g_qs")), sToggle("queuePerDrive", t("g_q")))}
     ${srow("history", esc(t("g_h")), esc(t("g_hs")), `<button class="b" data-act="sclear">${ic("trash-2")}${esc(t("clear_history"))}</button>`)}`,
   cpy: () => `<h2>${esc(t("p_cpy"))}</h2>
     ${srow("replace", esc(t("k_conf")), esc(t("k_confs")), sSelect("onConflict", [["ask", t("ask")], ["replace_if_newer", t("o_newer")], ["skip", t("o_skip")], ["keep_both", t("o_both")]], t("k_conf")))}
-    ${srow("shield-check", esc(t("verify")), esc(t("k_vs")), sToggle("verify"))}
-    ${srow("clock", esc(t("k_keep")), esc(t("k_keeps")), sToggle("keepMeta"))}
+    ${srow("shield-check", esc(t("verify")), esc(t("k_vs")), sToggle("verify", t("verify")))}
+    ${srow("clock", esc(t("k_keep")), esc(t("k_keeps")), sToggle("keepMeta", t("k_keep")))}
     ${srow("triangle-alert", esc(t("k_err")), esc(t("k_errs")), sSelect("onError", [["retry", t("k_err_retry")], ["skip", t("k_err_skip")], ["ask", t("ask")]], t("k_err")))}
     ${srow("scissors", esc(t("k_cut")), esc(t("k_cuts")), sSelect("afterCut", [["ask", t("ask")], ["move", t("k_cut_move")], ["copy", t("k_cut_copy")]], t("k_cut")))}`,
   win: () => `<h2>${esc(t("p_win"))}</h2>
-    ${srow("mouse-pointer-click", esc(t("i_menu")), esc(BOOT.portable ? t("i_portable") : t("i_menus")), sToggle("contextMenu", BOOT.portable ? "disabled" : ""), BOOT.portable ? "off" : "")}
+    ${srow("mouse-pointer-click", esc(t("i_menu")), esc(BOOT.portable ? t("i_portable") : t("i_menus")), sToggle("contextMenu", t("i_menu"), BOOT.portable ? "disabled" : ""), BOOT.portable ? "off" : "")}
     ${srow("clipboard-paste", `${esc(t("i_ctrl"))}<span class="soon">${esc(t("soon"))}</span>`, esc(t("i_ctrls")), toggle("noop", false, "", `disabled aria-label="${esc(t("i_ctrl"))}"`), "off")}`,
   abt: () => `<h2>${esc(t("p_abt"))}</h2>
     <div class="about"><svg width="64" height="64" aria-hidden="true"><use href="#logo"/></svg>
       <div><b>copyIT</b><div class="v n">${esc(BOOT.version)} · MIT${BOOT.portable ? ` · ${esc(t("portable_ed"))}` : ""}</div></div></div>
-    ${BOOT.portable ? "" : srow("download", esc(t("a_upd")), esc(t("a_upds")), sToggle("autoUpdate"))}
+    ${BOOT.portable ? "" : srow("download", esc(t("a_upd")), esc(t("a_upds")), sToggle("autoUpdate", t("a_upd")))}
     ${srow("rotate-cw", esc(SET.update ? t("update_ready", SET.update.version) : t("check_now")), esc(SET.updateMsg), SET.update
       ? (BOOT.portable
         ? `<button class="b ac" data-act="url" data-url="${REPO}/releases/latest">${ic("external-link")}${esc(t("download_new"))}</button>`
@@ -894,32 +959,66 @@ const PANES = {
     ${srow("scale", esc(t("a_lic")), esc(t("a_lics")), `<button class="b" data-act="url" data-url="${REPO}/blob/main/LICENSE">${ic("external-link")}${esc(t("open"))}</button>`)}`,
 };
 
+let savedS = null;
+let saveSeq = 0;
+let saveQueue = Promise.resolve();
+let pendingSaves = 0;
+
 async function saveSettings() {
+  const seq = ++saveSeq;
+  const next = { ...S };
   applySettings();
-  await invoke("settings_set", { settings: S }).catch(() => {});
+  pendingSaves++;
+  saveQueue = saveQueue.then(async () => {
+    try {
+      await invoke("settings_set", { settings: next });
+      savedS = next;
+      if (seq === saveSeq) setSettingsError("");
+    } catch (e) {
+      if (seq !== saveSeq) return;
+      S = { ...savedS };
+      applySettings();
+      SET.err = String(e?.message ?? e);
+      settingsRender(true);
+    } finally {
+      pendingSaves--;
+    }
+  });
+  return saveQueue;
 }
 ACT.pane = (el) => { SET.pane = el.dataset.v; settingsRender(); };
-ACT.set = (el) => { S[el.dataset.k] = el.dataset.v; saveSettings(); settingsRender(); };
+ACT.set = (el) => {
+  const key = el.dataset.k;
+  S[key] = el.dataset.v;
+  saveSettings();
+  if (key === "lang") settingsRender(true);
+  else syncSettingsDom();
+};
 ACT.setb = (el) => { S[el.dataset.k] = el.checked; saveSettings(); };
 ACT.sets = (el) => { S[el.dataset.k] = el.value; saveSettings(); };
-ACT.accw = (el) => { S.accent = el.checked ? "windows" : "blue"; saveSettings(); settingsRender(); };
-ACT.sclear = async (el) => { await invoke("history_clear"); el.disabled = true; };
+ACT.accw = (el) => { S.accent = el.checked ? "windows" : "blue"; syncSettingsDom(); saveSettings(); };
+ACT.sclear = async (el) => {
+  try {
+    await invoke("history_clear");
+    el.disabled = true;
+  } catch { /* leave the button enabled for another try */ }
+};
 ACT.noop = () => {};
 ACT.scheck = async () => {
   SET.updateMsg = t("checking");
-  settingsRender();
+  settingsRender(true);
   const u = await checkUpdate();
   SET.update = u || null;
   SET.updateMsg = u === undefined ? t("update_err") : u ? "" : t("up_to_date");
-  settingsRender();
+  settingsRender(true);
 };
 ACT.sinstall = async () => {
-  if (!(await invoke("update_begin"))) { SET.updateMsg = t("update_busy"); settingsRender(); return; }
+  if (!(await invoke("update_begin"))) { SET.updateMsg = t("update_busy"); settingsRender(true); return; }
   SET.updateMsg = t("installing");
-  settingsRender();
+  settingsRender(true);
   try { await SET.update.downloadAndInstall(); await T.process.relaunch(); } catch {
     await invoke("update_release").catch(() => {});
-    SET.updateMsg = t("update_err"); settingsRender();
+    SET.updateMsg = t("update_err"); settingsRender(true);
   }
 };
 
@@ -928,12 +1027,18 @@ ACT.sinstall = async () => {
 (async () => {
   BOOT = await invoke("boot");
   S = BOOT.settings;
+  savedS = { ...S };
   applySettings();
   T.event.listen("settings", (e) => {
+    if (VIEW === "settings" && pendingSaves > 0) { savedS = { ...e.payload }; return; }
+    const oldLang = S?.lang;
     S = e.payload;
+    savedS = { ...S };
     applySettings();
-    if (VIEW === "settings") settingsRender();
-    else if (VIEW === "job") { J.key = ""; jobRender(); }
+    if (VIEW === "settings") {
+      if (oldLang !== S.lang) settingsRender(true);
+      else syncSettingsDom();
+    } else if (VIEW === "job") { J.key = ""; jobRender(); }
     else RENDER();
   });
   if (VIEW === "job") await jobStart();

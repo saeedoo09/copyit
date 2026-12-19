@@ -124,7 +124,10 @@ pub fn accent() -> Option<(String, String)> {
         return None;
     }
     // Eight RGBA colors: Light3, Light2, Light1, Accent, Dark1, Dark2, Dark3, …
-    Some((hex(&palette[16..20]), hex(&palette[4..8])))
+    // The base Accent entry matches the app's logo; the derived shades are
+    // hue-shifted and were visibly off.
+    let base = hex(&palette[12..16]);
+    Some((base.clone(), base))
 }
 
 /// Keeps the computer from sleeping while this thread runs a job. The state

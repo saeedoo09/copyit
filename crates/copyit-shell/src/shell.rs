@@ -148,7 +148,7 @@ impl IExplorerCommand_Impl for Command_Impl {
     }
 
     fn GetIcon(&self, _items: Ref<IShellItemArray>) -> Result<PWSTR> {
-        dup(&format!("{},0", exe().display()))
+        dup(&format!("\"{}\",0", exe().display()))
     }
 
     fn GetToolTip(&self, _items: Ref<IShellItemArray>) -> Result<PWSTR> {

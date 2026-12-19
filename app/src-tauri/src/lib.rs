@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::window::{Effect, EffectsBuilder};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 pub struct App {
@@ -65,12 +65,13 @@ fn open(
         .decorations(false)
         .shadow(true)
         .transparent(true)
-        .visible(false);
+        .visible(false)
+        .theme(theme_of(&settings));
     if !resizable_width {
         b = b.max_inner_size(WIDTH, 4000.0);
     }
     if settings.transparent {
-        b = b.effects(effects());
+        b = b.effects(effects(&settings));
     }
     let w = match b.build() {
         Ok(w) => w,
@@ -85,9 +86,21 @@ fn open(
     Ok(w)
 }
 
-fn effects() -> tauri::utils::config::WindowEffectsConfig {
+fn theme_of(settings: &Settings) -> Option<Theme> {
+    match settings.theme.as_str() {
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        _ => None,
+    }
+}
+
+fn effects(settings: &Settings) -> tauri::utils::config::WindowEffectsConfig {
     let effect = if platform::is_win11() {
-        Effect::Mica
+        match settings.theme.as_str() {
+            "dark" => Effect::MicaDark,
+            "light" => Effect::MicaLight,
+            _ => Effect::Mica,
+        }
     } else {
         Effect::Acrylic
     };
@@ -336,12 +349,15 @@ fn start(app: &AppHandle, mode: Mode, sources: Vec<PathBuf>, dest: PathBuf) -> R
 
 fn remember(app: &AppHandle, dest: &Path) {
     let state = app_state(app);
-    let updated = {
-        let mut s = state.settings.lock().unwrap();
-        s.remember_place(dest);
-        s.clone()
-    };
-    let _ = updated.save(&state.data_dir);
+    let mut updated = state.settings();
+    updated.remember_place(dest);
+    match updated.save(&state.data_dir) {
+        Ok(()) => {
+            *state.settings.lock().unwrap() = updated.clone();
+            let _ = app.emit("settings", &updated);
+        }
+        Err(e) => eprintln!("could not save the recent places: {e}"),
+    }
 }
 
 // ----------------------------------------------------------------- commands
@@ -405,20 +421,33 @@ async fn settings_set(app: AppHandle, settings: Settings) -> Res<()> {
     tauri::async_runtime::spawn_blocking(move || -> Res<()> {
         let state = app_state(&app);
         let old = state.settings();
-        settings.save(&state.data_dir).map_err(|e| e.to_string())?;
-        *state.settings.lock().unwrap() = settings.clone();
         let lang = Lang::resolve(&settings.lang);
+        let theme_changed = old.theme != settings.theme;
+        settings.save(&state.data_dir).map_err(|e| e.to_string())?;
         if !state.portable
             && (old.context_menu != settings.context_menu || old.lang != settings.lang)
         {
-            platform::set_context_menu(settings.context_menu, lang).map_err(|e| e.to_string())?;
+            if let Err(e) = platform::set_context_menu(settings.context_menu, lang) {
+                let msg = match old.save(&state.data_dir) {
+                    Ok(()) => e.to_string(),
+                    Err(r) => format!("{e}; could not restore the previous settings: {r}"),
+                };
+                return Err(msg);
+            }
         }
+        *state.settings.lock().unwrap() = settings.clone();
         if old.lang != settings.lang {
             platform::set_jump_list(lang);
         }
-        if old.transparent != settings.transparent {
+        if theme_changed {
+            let theme = theme_of(&settings);
             for w in app.webview_windows().values() {
-                let _ = w.set_effects(settings.transparent.then(effects));
+                let _ = w.set_theme(theme);
+            }
+        }
+        if old.transparent != settings.transparent || (theme_changed && settings.transparent) {
+            for w in app.webview_windows().values() {
+                let _ = w.set_effects(settings.transparent.then(|| effects(&settings)));
             }
         }
         let _ = app.emit("settings", &settings);
@@ -501,16 +530,17 @@ fn job_start(app: AppHandle, id: u64, dest: String, mode: Mode, dont_ask: bool) 
     state.jobs.ensure_launchable()?;
     let entry = state.jobs.get(id).ok_or("no such job")?;
     if dont_ask {
-        let updated = {
-            let mut s = state.settings.lock().unwrap();
-            s.after_cut = if mode == Mode::Move {
-                "move".into()
-            } else {
-                "copy".into()
-            };
-            s.clone()
+        let mut updated = state.settings();
+        updated.after_cut = if mode == Mode::Move {
+            "move".into()
+        } else {
+            "copy".into()
         };
-        let _ = updated.save(&state.data_dir);
+        updated
+            .save(&state.data_dir)
+            .map_err(|e| format!("could not save the settings: {e}"))?;
+        *state.settings.lock().unwrap() = updated.clone();
+        let _ = app.emit("settings", &updated);
     }
     let dest = PathBuf::from(dest);
     remember(&app, &dest);
@@ -728,7 +758,7 @@ fn installer_call(arg: Option<&str>) -> bool {
         Some("--unregister") => false,
         _ => return false,
     };
-    if platform::portable_data_dir().is_some() {
+    if on && platform::portable_data_dir().is_some() {
         return true;
     }
     // The same folder Tauri's app_data_dir() gives, without starting Tauri.
